@@ -31,3 +31,4 @@ E:\temptest\program\VideoCensor\VideoCensor\obj\Debug\net9.0-windows\refint\Vide
 E:\temptest\program\VideoCensor\VideoCensor\obj\Debug\net9.0-windows\VideoCensor.pdb
 E:\temptest\program\VideoCensor\VideoCensor\obj\Debug\net9.0-windows\VideoCensor.genruntimeconfig.cache
 E:\temptest\program\VideoCensor\VideoCensor\obj\Debug\net9.0-windows\ref\VideoCensor.dll
+E:\temptest\program\VideoCensor\VideoCensor\obj\Debug\net9.0-windows\VideoCensor.sourcelink.json

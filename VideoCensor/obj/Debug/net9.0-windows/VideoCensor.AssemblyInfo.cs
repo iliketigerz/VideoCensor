@@ -14,7 +14,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("VideoCensor")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+c3080524233b6e786e48de5bf4a9aba3d04ee21d")]
 [assembly: System.Reflection.AssemblyProductAttribute("VideoCensor")]
 [assembly: System.Reflection.AssemblyTitleAttribute("VideoCensor")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using OpenCvSharp;
+using System.Diagnostics;
 
 namespace VideoCensor
 {
@@ -15,6 +16,7 @@ namespace VideoCensor
     {
         public long Frame { get; set; }
         public TrackerRegion Region { get; set; }
+        public byte[] PreviewJpeg { get; set; }
     }
 
     public class TrackResult
@@ -23,6 +25,7 @@ namespace VideoCensor
         public long LastGoodFrame { get; set; }
         public long EventFrame { get; set; }     // frame where it was lost / stopped
         public string Message { get; set; }
+
     }
 
     public static class RegionTracker
@@ -31,21 +34,24 @@ namespace VideoCensor
         private const int MaxCorners = 150;
         private const int MinPoints = 4;
         private const double MinInlierRatio = 0.25;
-        private const double MaxForwardBackwardError = 1.0;
-        private const double MinScaleStep = 0.8, MaxScaleStep = 1.25;
-        private const double MaxRotationStepDegrees = 20;
+        private const double MaxForwardBackwardError = 2.0;
+        private const int MaxMissedFrames = 5;
+        private const double MinScaleStep = 0.95, MaxScaleStep = 1.05;
+        private const double MaxRotationStepDegrees = 8;
         private const int BackwardChunkSize = 48;
 
         public static TrackResult Run(
-            string videoPath,
-            TrackerRegion startRegion,
-            long startFrame,
-            int direction,                   // +1 forwards, -1 backwards
-            long? stopFrame,
-            HashSet<long> keyframes,         // snapshot of manual keyframes
-            long totalFrames,
-            CancellationToken token,
-            IProgress<TrackProgress> progress)
+    string videoPath,
+    TrackerRegion startRegion,
+    long startFrame,
+    int direction,
+    long? stopFrame,
+    HashSet<long> keyframes,
+    bool trackRotation,
+    bool trackScale,
+    long totalFrames,
+    CancellationToken token,
+    IProgress<TrackProgress> progress)
         {
             using (var cap = new VideoCapture(videoPath, VideoCaptureAPIs.FFMPEG))
             {
@@ -61,6 +67,10 @@ namespace VideoCensor
                 TrackerRegion region = startRegion;
                 long lastGood = startFrame;
                 Mat prev = null;
+                Mat anchor = null;
+                var missed = new List<long>();
+                var previewClock = Stopwatch.StartNew();
+                long lastPreviewMs = -1000;
 
                 try
                 {
@@ -71,6 +81,8 @@ namespace VideoCensor
 
                         if (prev == null)           // the starting frame itself
                         {
+                            if (!trackRotation && !trackScale)
+                                anchor = MakeAnchor(curr, region);
                             prev = curr;
                             continue;
                         }
@@ -87,27 +99,53 @@ namespace VideoCensor
                             return Result(TrackStopReason.ReachedKeyframe, lastGood, f);
                         }
 
-                        if (!TryStep(prev, curr, ref region))
+                        TrackerRegion trial = region;
+
+                        if (TryStep(prev, curr, ref trial, trackRotation, trackScale))
                         {
-                            curr.Dispose();
-                            return Result(TrackStopReason.Lost, lastGood, f);
+                            if (anchor != null) RefineWithAnchor(curr, anchor, ref trial);
+                            // Recovered: frames we skipped hold the old region
+                            foreach (long m in missed)
+                                progress.Report(new TrackProgress { Frame = m, Region = region });
+                            missed.Clear();
+
+                            region = trial;
+                            byte[] jpeg = null;
+                            if (previewClock.ElapsedMilliseconds - lastPreviewMs >= 80)
+                            {
+                                jpeg = MakePreview(curr);
+                                lastPreviewMs = previewClock.ElapsedMilliseconds;
+                            }
+
+                            progress.Report(new TrackProgress { Frame = f, Region = region, PreviewJpeg = jpeg });
+                            lastGood = f;
+
+                            prev.Dispose();
+                            prev = curr;
                         }
+                        else
+                        {
+                            // Keep 'prev' (the last good frame) and try the next frame against it
+                            curr.Dispose();
+                            missed.Add(f);
 
-                        progress.Report(new TrackProgress { Frame = f, Region = region });
-                        lastGood = f;
-
-                        prev.Dispose();
-                        prev = curr;
+                            if (missed.Count > MaxMissedFrames)
+                                return Result(TrackStopReason.Lost, lastGood, missed[0]);
+                        }
 
                         if (stopFrame.HasValue && f == stopFrame.Value)
                             return Result(TrackStopReason.ReachedStopFrame, lastGood, f);
                     }
+
+                    if (missed.Count > 0)
+                        return Result(TrackStopReason.Lost, lastGood, missed[0]);
 
                     return Result(TrackStopReason.ReachedEnd, lastGood, lastGood);
                 }
                 finally
                 {
                     if (prev != null) prev.Dispose();
+                    if (anchor != null) anchor.Dispose();
                 }
             }
         }
@@ -179,16 +217,31 @@ namespace VideoCensor
             }
         }
 
+        private static byte[] MakePreview(Mat gray)
+        {
+            double scale = Math.Min(1.0, 640.0 / gray.Width);
+
+            using (var small = new Mat())
+            {
+                Cv2.Resize(gray, small, new OpenCvSharp.Size(), scale, scale, InterpolationFlags.Area);
+                return small.ToBytes(".jpg");
+            }
+        }
+
         // Moves 'region' from the 'prev' frame to the 'curr' frame.
         // Returns false if the target can't be followed reliably.
-        private static bool TryStep(Mat prev, Mat curr, ref TrackerRegion region)
+        private static bool TryStep(Mat prev, Mat curr, ref TrackerRegion region,
+     bool trackRotation, bool trackScale)
         {
             // 1. Find features inside the (possibly rotated) region
             Point2f[] pts;
             using (var mask = new Mat(prev.Size(), MatType.CV_8UC1, Scalar.All(0)))
             {
-                var poly = region.GetCorners()
-                    .Select(c => new OpenCvSharp.Point((int)Math.Round(c.X), (int)Math.Round(c.Y)))
+                TrackerRegion inner = region;          // struct copy, region itself is untouched
+                inner.Width *= 0.85f;
+                inner.Height *= 0.85f;
+                var poly = inner.GetCorners()
+                                    .Select(c => new OpenCvSharp.Point((int)Math.Round(c.X), (int)Math.Round(c.Y)))
                     .ToArray();
 
                 Cv2.FillConvexPoly(mask, poly, Scalar.All(255));
@@ -199,14 +252,14 @@ namespace VideoCensor
                 return false;
 
             // 2. Optical flow forwards, then backwards as a sanity check
-            var winSize = new OpenCvSharp.Size(21, 21);
+            var winSize = new OpenCvSharp.Size(31, 31);
             Point2f[] next = (Point2f[])pts.Clone();
             Cv2.CalcOpticalFlowPyrLK(prev, curr, pts, ref next,
-                out byte[] status, out float[] err, winSize, 3);
+                out byte[] status, out float[] err, winSize, 4);
 
             Point2f[] back = (Point2f[])pts.Clone();
             Cv2.CalcOpticalFlowPyrLK(curr, prev, next, ref back,
-                out byte[] status2, out float[] err2, winSize, 3);
+                out byte[] status2, out float[] err2, winSize, 4);
 
             var from = new List<Point2f>();
             var to = new List<Point2f>();
@@ -229,53 +282,141 @@ namespace VideoCensor
             if (from.Count < MinPoints)
                 return false;
 
-            // 3. Fit rotation + uniform scale + translation
-            using (var fromMat = Mat.FromArray(from.ToArray()))
-            using (var toMat = Mat.FromArray(to.ToArray()))
-            using (var inliers = new Mat())
-            using (var m = Cv2.EstimateAffinePartial2D(fromMat, toMat, inliers))
+            double ncx, ncy;
+            double nw = region.Width, nh = region.Height, nrot = region.Rotation;
+
+            if (!trackRotation && !trackScale)
             {
-                if (m == null || m.Empty())
+                // 3a. Translation only: median of the flow vectors
+                var dxs = new double[from.Count];
+                var dys = new double[from.Count];
+
+                for (int i = 0; i < from.Count; i++)
+                {
+                    dxs[i] = to[i].X - from[i].X;
+                    dys[i] = to[i].Y - from[i].Y;
+                }
+
+                double mdx = Median(dxs), mdy = Median(dys);
+
+                int agree = 0;
+                for (int i = 0; i < from.Count; i++)
+                    if (Math.Abs(dxs[i] - mdx) <= 3 && Math.Abs(dys[i] - mdy) <= 3)
+                        agree++;
+
+                if (agree < MinPoints || agree < MinInlierRatio * from.Count)
                     return false;
 
-                int inlierCount = Cv2.CountNonZero(inliers);
-                if (inlierCount < MinPoints ||
-                    inlierCount < MinInlierRatio * from.Count)
-                    return false;
+                ncx = region.CenterX + mdx;
+                ncy = region.CenterY + mdy;
+            }
+            else
+            {
+                // 3b. Rotation and/or scale: similarity transform fit
+                using (var fromMat = Mat.FromArray(from.ToArray()))
+                using (var toMat = Mat.FromArray(to.ToArray()))
+                using (var inliers = new Mat())
+                using (var m = Cv2.EstimateAffinePartial2D(fromMat, toMat, inliers))
+                {
+                    if (m == null || m.Empty())
+                        return false;
 
-                double a = m.At<double>(0, 0);
-                double b = m.At<double>(1, 0);
-                double tx = m.At<double>(0, 2);
-                double ty = m.At<double>(1, 2);
+                    int inlierCount = Cv2.CountNonZero(inliers);
+                    if (inlierCount < MinPoints ||
+                        inlierCount < MinInlierRatio * from.Count)
+                        return false;
 
-                double scale = Math.Sqrt(a * a + b * b);
-                double angle = Math.Atan2(b, a) * 180.0 / Math.PI;
+                    double a = m.At<double>(0, 0);
+                    double b = m.At<double>(1, 0);
+                    double tx = m.At<double>(0, 2);
+                    double ty = m.At<double>(1, 2);
 
-                if (scale < MinScaleStep || scale > MaxScaleStep ||
-                    Math.Abs(angle) > MaxRotationStepDegrees)
-                    return false;
+                    double scale = Math.Sqrt(a * a + b * b);
+                    double angle = Math.Atan2(b, a) * 180.0 / Math.PI;
 
-                double cx = region.CenterX, cy = region.CenterY;
-                double ncx = m.At<double>(0, 0) * cx + m.At<double>(0, 1) * cy + tx;
-                double ncy = m.At<double>(1, 0) * cx + m.At<double>(1, 1) * cy + ty;
+                    if (scale < MinScaleStep || scale > MaxScaleStep ||
+                        Math.Abs(angle) > MaxRotationStepDegrees)
+                        return false;
 
-                // Target has left the frame
-                if (ncx < 0 || ncy < 0 || ncx > prev.Width || ncy > prev.Height)
-                    return false;
+                    double cx = region.CenterX, cy = region.CenterY;
+                    ncx = m.At<double>(0, 0) * cx + m.At<double>(0, 1) * cy + tx;
+                    ncy = m.At<double>(1, 0) * cx + m.At<double>(1, 1) * cy + ty;
 
-                float nw = (float)(region.Width * scale);
-                float nh = (float)(region.Height * scale);
+                    if (trackScale) { nw *= scale; nh *= scale; }
+                    if (trackRotation) nrot += angle;
+                }
+            }
 
-                if (nw < 8 || nh < 8)
-                    return false;
+            // Target has left the frame, or the region has collapsed
+            if (ncx < 0 || ncy < 0 || ncx > prev.Width || ncy > prev.Height)
+                return false;
 
-                region.CenterX = (float)ncx;
-                region.CenterY = (float)ncy;
-                region.Width = nw;
-                region.Height = nh;
-                region.Rotation = (float)(region.Rotation + angle);
-                return true;
+            if (nw < 8 || nh < 8)
+                return false;
+
+            region.CenterX = (float)ncx;
+            region.CenterY = (float)ncy;
+            region.Width = (float)nw;
+            region.Height = (float)nh;
+            region.Rotation = (float)nrot;
+            return true;
+        }
+
+        private static double Median(double[] values)
+        {
+            var copy = (double[])values.Clone();
+            Array.Sort(copy);
+            return copy[copy.Length / 2];
+        }
+
+        private static Mat MakeAnchor(Mat gray, TrackerRegion r)
+        {
+            if (Math.Abs(r.Rotation) > 0.5f) return null;
+
+            int w = (int)Math.Round(r.Width), h = (int)Math.Round(r.Height);
+            int x = (int)Math.Round(r.CenterX - r.Width / 2f);
+            int y = (int)Math.Round(r.CenterY - r.Height / 2f);
+
+            if (x < 0 || y < 0 || x + w > gray.Width || y + h > gray.Height || w < 16 || h < 16)
+                return null;
+
+            using (var roi = new Mat(gray, new Rect(x, y, w, h)))
+                return roi.Clone();
+        }
+
+        private static void RefineWithAnchor(Mat curr, Mat anchor, ref TrackerRegion region)
+        {
+            const int Search = 10;
+            int w = anchor.Width, h = anchor.Height;
+            int tlx = (int)Math.Round(region.CenterX - w / 2f);
+            int tly = (int)Math.Round(region.CenterY - h / 2f);
+
+            int wx = Math.Max(0, tlx - Search), wy = Math.Max(0, tly - Search);
+            int wx2 = Math.Min(curr.Width, tlx + w + Search);
+            int wy2 = Math.Min(curr.Height, tly + h + Search);
+
+            if (wx2 - wx < w || wy2 - wy < h) return;
+
+            using (var window = new Mat(curr, new Rect(wx, wy, wx2 - wx, wy2 - wy)))
+            using (var result = new Mat())
+            {
+                Cv2.MatchTemplate(window, anchor, result, TemplateMatchModes.CCoeffNormed);
+
+                double minVal, maxVal;
+                OpenCvSharp.Point minLoc, maxLoc;
+                Cv2.MinMaxLoc(result, out minVal, out maxVal, out minLoc, out maxLoc);
+
+                if (maxVal < 0.7) return;     // appearance changed: trust the optical flow
+
+                double dx = wx + maxLoc.X - tlx;
+                double dy = wy + maxLoc.Y - tly;
+
+                // Partial correction keeps it smooth and resists false matches
+                region.CenterX += (float)(dx * 0.3);
+                region.CenterY += (float)(dy * 0.3);
             }
         }
+
+
     }
 }

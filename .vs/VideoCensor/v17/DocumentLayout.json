@@ -3,20 +3,36 @@
   "WorkspaceRootPath": "E:\\temptest\\program\\VideoCensor\\",
   "Documents": [
     {
-      "AbsoluteMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|e:\\temptest\\program\\videocensor\\videocensor\\regiontracker.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}",
-      "RelativeMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|solutionrelative:videocensor\\regiontracker.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}"
-    },
-    {
       "AbsoluteMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|e:\\temptest\\program\\videocensor\\videocensor\\form1.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}",
       "RelativeMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|solutionrelative:videocensor\\form1.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}"
     },
     {
-      "AbsoluteMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|e:\\temptest\\program\\videocensor\\videocensor\\videofile.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}",
-      "RelativeMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|solutionrelative:videocensor\\videofile.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}"
+      "AbsoluteMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|e:\\temptest\\program\\videocensor\\videocensor\\projectfile.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}",
+      "RelativeMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|solutionrelative:videocensor\\projectfile.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}"
+    },
+    {
+      "AbsoluteMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|e:\\temptest\\program\\videocensor\\videocensor\\effects.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}",
+      "RelativeMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|solutionrelative:videocensor\\effects.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}"
     },
     {
       "AbsoluteMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|e:\\temptest\\program\\videocensor\\videocensor\\tracker.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}",
       "RelativeMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|solutionrelative:videocensor\\tracker.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}"
+    },
+    {
+      "AbsoluteMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|e:\\temptest\\program\\videocensor\\videocensor\\regiontracker.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}",
+      "RelativeMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|solutionrelative:videocensor\\regiontracker.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}"
+    },
+    {
+      "AbsoluteMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|e:\\temptest\\program\\videocensor\\videocensor\\timelinecontrol.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}",
+      "RelativeMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|solutionrelative:videocensor\\timelinecontrol.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}"
+    },
+    {
+      "AbsoluteMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|e:\\temptest\\program\\videocensor\\videocensor\\performancehelpers.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}",
+      "RelativeMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|solutionrelative:videocensor\\performancehelpers.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}"
+    },
+    {
+      "AbsoluteMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|e:\\temptest\\program\\videocensor\\videocensor\\videofile.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}",
+      "RelativeMoniker": "D:0:0:{360FFB0E-E09B-4D5F-81C1-8B369CB8EAA9}|VideoCensor\\VideoCensor.csproj|solutionrelative:videocensor\\videofile.cs||{A6C744A8-0E4A-4FC6-886A-064283054674}"
     }
   ],
   "DocumentGroupContainers": [
@@ -26,17 +42,69 @@
       "DocumentGroups": [
         {
           "DockedWidth": 200,
-          "SelectedChildIndex": 0,
+          "SelectedChildIndex": 7,
           "Children": [
             {
               "$type": "Document",
-              "DocumentIndex": 0,
+              "DocumentIndex": 1,
+              "Title": "ProjectFile.cs",
+              "DocumentMoniker": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\ProjectFile.cs",
+              "RelativeDocumentMoniker": "VideoCensor\\ProjectFile.cs",
+              "ToolTip": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\ProjectFile.cs",
+              "RelativeToolTip": "VideoCensor\\ProjectFile.cs",
+              "ViewState": "AgIAADUAAAAAAAAAAAAowFwAAAABAAAAAAAAAA==",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000738|",
+              "WhenOpened": "2026-12-07T23:02:45.179Z",
+              "EditorCaption": ""
+            },
+            {
+              "$type": "Document",
+              "DocumentIndex": 2,
+              "Title": "Effects.cs",
+              "DocumentMoniker": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\Effects.cs",
+              "RelativeDocumentMoniker": "VideoCensor\\Effects.cs",
+              "ToolTip": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\Effects.cs",
+              "RelativeToolTip": "VideoCensor\\Effects.cs",
+              "ViewState": "AgIAAEkAAAAAAAAAAAAcwFMAAABVAAAAAAAAAA==",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000738|",
+              "WhenOpened": "2026-12-07T22:41:29.348Z",
+              "EditorCaption": ""
+            },
+            {
+              "$type": "Document",
+              "DocumentIndex": 6,
+              "Title": "PerformanceHelpers.cs",
+              "DocumentMoniker": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\PerformanceHelpers.cs",
+              "RelativeDocumentMoniker": "VideoCensor\\PerformanceHelpers.cs",
+              "ToolTip": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\PerformanceHelpers.cs",
+              "RelativeToolTip": "VideoCensor\\PerformanceHelpers.cs",
+              "ViewState": "AgIAACIAAAAAAAAAAAAswC0AAAAjAAAAAAAAAA==",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000738|",
+              "WhenOpened": "2026-12-07T22:12:52.15Z",
+              "EditorCaption": ""
+            },
+            {
+              "$type": "Document",
+              "DocumentIndex": 5,
+              "Title": "TimelineControl.cs",
+              "DocumentMoniker": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\TimelineControl.cs",
+              "RelativeDocumentMoniker": "VideoCensor\\TimelineControl.cs",
+              "ToolTip": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\TimelineControl.cs",
+              "RelativeToolTip": "VideoCensor\\TimelineControl.cs",
+              "ViewState": "AgIAACMAAAAAAAAAAAAYwDkAAAAZAAAAAAAAAA==",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000738|",
+              "WhenOpened": "2026-12-07T21:51:20.484Z",
+              "EditorCaption": ""
+            },
+            {
+              "$type": "Document",
+              "DocumentIndex": 4,
               "Title": "RegionTracker.cs",
               "DocumentMoniker": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\RegionTracker.cs",
               "RelativeDocumentMoniker": "VideoCensor\\RegionTracker.cs",
               "ToolTip": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\RegionTracker.cs",
               "RelativeToolTip": "VideoCensor\\RegionTracker.cs",
-              "ViewState": "AgIAAA4AAAAAAAAAAAAYwCAAAAAzAAAAAAAAAA==",
+              "ViewState": "AgIAAHkAAAAAAAAAAAAIwJMAAAA5AAAAAAAAAA==",
               "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000738|",
               "WhenOpened": "2026-12-07T16:36:44.438Z",
               "EditorCaption": ""
@@ -49,13 +117,14 @@
               "RelativeDocumentMoniker": "VideoCensor\\Tracker.cs",
               "ToolTip": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\Tracker.cs",
               "RelativeToolTip": "VideoCensor\\Tracker.cs",
-              "ViewState": "AgIAACAAAAAAAAAAAAAswDQAAAAaAAAAAAAAAA==",
+              "ViewState": "AgIAAEAAAAAAAAAAAAAowEwAAAAAAAAAAAAAAA==",
               "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000738|",
-              "WhenOpened": "2026-12-07T15:46:55.915Z"
+              "WhenOpened": "2026-12-07T15:46:55.915Z",
+              "EditorCaption": ""
             },
             {
               "$type": "Document",
-              "DocumentIndex": 2,
+              "DocumentIndex": 7,
               "Title": "VideoFile.cs",
               "DocumentMoniker": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\VideoFile.cs",
               "RelativeDocumentMoniker": "VideoCensor\\VideoFile.cs",
@@ -63,19 +132,21 @@
               "RelativeToolTip": "VideoCensor\\VideoFile.cs",
               "ViewState": "AgIAAAAAAAAAAAAAAAAAABUAAAAAAAAAAAAAAA==",
               "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000738|",
-              "WhenOpened": "2026-12-07T15:21:29.34Z"
+              "WhenOpened": "2026-12-07T15:21:29.34Z",
+              "EditorCaption": ""
             },
             {
               "$type": "Document",
-              "DocumentIndex": 1,
+              "DocumentIndex": 0,
               "Title": "Form1.cs",
               "DocumentMoniker": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\Form1.cs",
               "RelativeDocumentMoniker": "VideoCensor\\Form1.cs",
               "ToolTip": "E:\\temptest\\program\\VideoCensor\\VideoCensor\\Form1.cs",
               "RelativeToolTip": "VideoCensor\\Form1.cs",
-              "ViewState": "AgIAAKoCAAAAAAAAAAAkwL8CAAAVAAAAAAAAAA==",
+              "ViewState": "AgIAAGYCAAAAAAAAAAAkwH4CAAAbAAAAAAAAAA==",
               "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000738|",
-              "WhenOpened": "2026-12-07T15:20:12.861Z"
+              "WhenOpened": "2026-12-07T15:20:12.861Z",
+              "EditorCaption": ""
             }
           ]
         }

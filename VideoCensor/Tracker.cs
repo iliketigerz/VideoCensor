@@ -72,6 +72,11 @@ namespace VideoCensor
         public long EndFrame { get; set; }
         public int ColorArgb { get; set; } = System.Drawing.Color.Lime.ToArgb();
 
+        public bool TrackRotation { get; set; }   // off by default
+        public bool TrackScale { get; set; }      // off by default
+
+        public List<EffectLayer> Effects { get; set; } = new List<EffectLayer>();
+
         // Frame number -> data for that frame. Frames with no entry
         // hold whatever the nearest earlier entry says.
         public Dictionary<long, TrackerFrame> Frames { get; set; } =
@@ -105,6 +110,30 @@ namespace VideoCensor
             return null;
         }
 
+        // For editing and drawing: like GetRegionAt, but a lost frame still returns
+        // the region where tracking stopped. Null if there is genuinely nothing to show.
+        public TrackerRegion? GetDisplayRegionAt(long frame)
+        {
+            if (!IsActiveAt(frame) || Frames.Count == 0)
+                return null;
+
+            for (long f = frame; f >= StartFrame; f--)
+            {
+                if (Frames.TryGetValue(f, out TrackerFrame data))
+                {
+                    if (data.Lost && data.Region.Width <= 0)
+                        return null;
+                    return data.Region;
+                }
+            }
+
+            return null;
+        }
+
+        // True only if this exact frame holds real tracked or manual data
+        public bool IsSolidAt(long frame) =>
+            Frames.TryGetValue(frame, out TrackerFrame d) && !d.Lost;
+
         // Used for manual edits now, and for tracker output later
         public void SetKeyframe(long frame, TrackerRegion region, KeyframeSource source)
         {
@@ -116,8 +145,9 @@ namespace VideoCensor
             };
         }
 
-        // Marks frames first..last as lost. Manual seeds are never overwritten.
-        public void MarkLostRange(long first, long last)
+        // Marks frames first..last as lost. 'held' is the last good region, kept so the
+        // UI can still show and edit something there. Manual seeds are never overwritten.
+        public void MarkLostRange(long first, long last, TrackerRegion? held = null)
         {
             for (long f = first; f <= last; f++)
             {
@@ -127,6 +157,7 @@ namespace VideoCensor
 
                 Frames[f] = new TrackerFrame
                 {
+                    Region = held ?? default(TrackerRegion),
                     Source = KeyframeSource.Tracked,
                     Lost = true
                 };
