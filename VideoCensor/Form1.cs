@@ -3,16 +3,18 @@ using OpenCvSharp;
 using SkiaSharp;
 using System;
 using System.Collections.Generic;
-using System.Drawing;
-using System.Windows.Forms;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
 using System.Diagnostics;
+using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
-using System.Runtime.InteropServices;
 using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using static VideoCensor.TrackerRegion;
+
 //using OpenCvSharp;
 
 namespace VideoCensor
@@ -88,6 +90,37 @@ namespace VideoCensor
         private string projectPath;
         private string lastSavedSnapshot = "";
 
+        private ComboBox trackPresetCombo;
+        private Button trackAdvancedButton;
+
+        private Button trackBackOneButton, trackForwardOneButton;
+        private Button jumpStartButton, jumpEndButton, removeKeyframeButton;
+
+        private ComboBox kindCombo;
+
+        private UndoHistory history = new UndoHistory();
+        private System.Windows.Forms.Timer commitTimer;
+        private string pendingLabel;
+        private bool restoring;
+        private ToolStripMenuItem undoItem, redoItem;
+
+        //private CheckBox maskCheck;
+        //private ComboBox maskModeCombo;
+        //private ListBox maskList;
+        //private Button maskAddButton, maskPickButton, maskRemoveButton;
+        //private Label maskToleranceLabel;
+        //private TrackBar maskToleranceSlider;
+        private bool pickingColour;
+        private ColourMaskPanel maskPanel;
+        private CollapsibleSection maskSection;
+
+        private Label maskHint;
+
+        private Button colourTrackButton;
+
+        private Button mergeButton;
+        private Label mergeLabel;
+
 
         public Form1()
         {
@@ -135,9 +168,23 @@ namespace VideoCensor
             fileMenu.DropDownItems.Add(MakeMenuItem("Save project as...", Keys.Control | Keys.Shift | Keys.S,
                 (s, e) => SaveProject(true)));
             fileMenu.DropDownItems.Add(new ToolStripSeparator());
+            fileMenu.DropDownItems.Add(MakeMenuItem("Export video...", Keys.Control | Keys.E,
+                (s, e) => ExportVideo()));
+            fileMenu.DropDownItems.Add(new ToolStripSeparator());
             fileMenu.DropDownItems.Add(MakeMenuItem("Exit", Keys.None, (s, e) => Close()));
 
             menu.Items.Add(fileMenu);
+
+            var editMenu = new ToolStripMenuItem("Edit");
+            undoItem = new ToolStripMenuItem("Undo") { ShortcutKeyDisplayString = "Ctrl+Z", Enabled = false };
+            redoItem = new ToolStripMenuItem("Redo") { ShortcutKeyDisplayString = "Ctrl+Y", Enabled = false };
+            undoItem.Click += (s, e) => UndoAction();
+            redoItem.Click += (s, e) => RedoAction();
+            editMenu.DropDownItems.Add(undoItem);
+            editMenu.DropDownItems.Add(redoItem);
+            menu.Items.Add(editMenu);
+
+
             Controls.Add(menu);
             MainMenuStrip = menu;
 
@@ -200,7 +247,7 @@ namespace VideoCensor
 
             var propertiesLabel = new Label
             {
-                Text = "Trackers",
+                Text = "Regions",
                 AutoSize = true,
                 Location = new System.Drawing.Point(10, 8)
             };
@@ -254,11 +301,21 @@ namespace VideoCensor
 
             deleteTrackerButton = new Button
             {
-                Text = "Delete tracker",
+                Text = "Delete region",
                 Size = new System.Drawing.Size(110, 28),
                 Location = new System.Drawing.Point(10, 300),
                 Enabled = false
             };
+
+            removeKeyframeButton = new Button
+            {
+                Text = "Remove keyframe",
+                Size = new System.Drawing.Size(125, 28),
+                Location = new System.Drawing.Point(125, 300),
+                Enabled = false
+            };
+            removeKeyframeButton.Click += (s, e) => RemoveKeyframeAtCurrentFrame();
+            propertiesPanel.Controls.Add(removeKeyframeButton);
 
             trackerList.DrawItem += (s, e) =>
             {
@@ -270,7 +327,7 @@ namespace VideoCensor
                     e.Graphics.FillRectangle(swatch, e.Bounds.X + 3, e.Bounds.Y + 4, 10, e.Bounds.Height - 8);
 
                 using (var text = new SolidBrush(t.Enabled ? e.ForeColor : Color.Gray))
-                    e.Graphics.DrawString(t.Name, e.Font, text, e.Bounds.X + 18, e.Bounds.Y + 2);
+                    e.Graphics.DrawString(t.Name + (t.Kind == RegionKind.Fixed ? "  [fixed]" : ""), e.Font, text, e.Bounds.X + 18, e.Bounds.Y + 2);
 
                 e.DrawFocusRectangle();
             };
@@ -293,6 +350,7 @@ namespace VideoCensor
                 selectedTracker.Name = nameBox.Text;
                 trackerList.Invalidate();
                 timeline.Invalidate();
+                ScheduleCommit("Rename region");
             };
 
             enabledCheck.CheckedChanged += (s, e) =>
@@ -302,18 +360,48 @@ namespace VideoCensor
                 selectedTracker.Enabled = enabledCheck.Checked;
                 trackerList.Invalidate();
                 videoPreview.Invalidate();
+                CommitUndo("Enable/disable region");
             };
+
+            kindCombo = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Location = new System.Drawing.Point(110, 217),
+                Width = 140,
+                BackColor = Color.FromArgb(30, 30, 30),
+                ForeColor = Color.White,
+                Enabled = false
+            };
+            kindCombo.Items.AddRange(new object[] { "Tracked", "Fixed" });
+            kindCombo.SelectedIndex = 0;
+
+            kindCombo.SelectedIndexChanged += (s, e) =>
+            {
+                if (isUpdatingUi || selectedTracker == null || isTracking) return;
+
+                selectedTracker.Kind = (RegionKind)kindCombo.SelectedIndex;
+                UpdatePropertiesPanel();
+                RefreshEffectPreview();
+                trackerList.Invalidate();
+                timeline.Invalidate();
+                videoPreview.Invalidate();
+                CommitUndo("Change region type");
+            };
+
+            propertiesPanel.Controls.Add(kindCombo);
 
             rotateCheck.CheckedChanged += (s, e) =>
             {
                 if (isUpdatingUi || selectedTracker == null) return;
                 selectedTracker.TrackRotation = rotateCheck.Checked;
+                CommitUndo("Change rotation tracking");
             };
 
             scaleCheck.CheckedChanged += (s, e) =>
             {
                 if (isUpdatingUi || selectedTracker == null) return;
                 selectedTracker.TrackScale = scaleCheck.Checked;
+                CommitUndo("Change scale tracking");
             };
 
             deleteTrackerButton.Click += (s, e) =>
@@ -323,6 +411,7 @@ namespace VideoCensor
                 SelectTracker(null);
                 RefreshTrackerList();
                 RefreshEffectPreview();
+                CommitUndo("Delete region");
             };
 
             showEffectsCombo = new ComboBox
@@ -427,6 +516,7 @@ namespace VideoCensor
                 UpdateEffectPanel();
                 isUpdatingUi = false;
                 RefreshEffectPreview();
+                CommitUndo("Change effect");
             };
 
             amountSlider.Scroll += (s, e) =>
@@ -436,6 +526,7 @@ namespace VideoCensor
                 fx.Amount = amountSlider.Value;
                 UpdateEffectLabels(fx);
                 RefreshEffectPreview();
+                ScheduleCommit("Change effect amount");
             };
 
             opacitySlider.Scroll += (s, e) =>
@@ -445,6 +536,7 @@ namespace VideoCensor
                 fx.Opacity = opacitySlider.Value;
                 UpdateEffectLabels(fx);
                 RefreshEffectPreview();
+                ScheduleCommit("Change effect opacity");
             };
 
             colourButton.Click += (s, e) =>
@@ -459,6 +551,7 @@ namespace VideoCensor
                     colourButton.BackColor = dlg.Color;
                     RefreshEffectPreview();
                 }
+                CommitUndo("Change effect colour");
             };
 
             propertiesPanel.Controls.Add(showEffectsCombo);
@@ -478,9 +571,22 @@ namespace VideoCensor
             propertiesPanel.Controls.Add(scaleCheck);
             propertiesPanel.Controls.Add(deleteTrackerButton);
 
-            propertiesPanel.ClientSizeChanged += (s, e) => LayoutPropertiesPanel(propertiesPanel);
-            LayoutPropertiesPanel(propertiesPanel);
+            maskPanel = new ColourMaskPanel { Visible = false };
 
+            maskPanel.Edited += (label, continuous) =>
+            {
+                if (CurrentEffect == null || !CurrentEffect.UseColourMask)
+                    SetPickMode(false);
+
+                RefreshEffectPreview();
+
+                if (continuous) ScheduleCommit(label);
+                else CommitUndo(label);
+            };
+
+            maskPanel.PickRequested += () => SetPickMode(!pickingColour);
+
+           
             mainLayout.Controls.Add(propertiesPanel, 1, 0);
 
             // Timeline panel
@@ -525,6 +631,9 @@ namespace VideoCensor
                 trackerList.Invalidate();
                 videoPreview.Invalidate();
             };
+
+            timeline.SplitRequested += t => SplitBlockAtPlayhead(t);
+            timeline.DeleteBlockRequested += (t, sec) => DeleteBlock(t, sec);
 
             // Fill control first, docked label last
             timelinePanel.Controls.Add(timeline);
@@ -631,6 +740,99 @@ namespace VideoCensor
             playbackPanel.Controls.Add(markStopButton);
             playbackPanel.Controls.Add(trackStatusLabel);
 
+            jumpStartButton = new Button
+            {
+                Text = "<<",
+                Size = new System.Drawing.Size(45, 32),
+                Location = new System.Drawing.Point(190, 10)
+            };
+            jumpEndButton = new Button
+            {
+                Text = ">>",
+                Size = new System.Drawing.Size(45, 32),
+                Location = new System.Drawing.Point(238, 10)
+            };
+            trackBackOneButton = new Button
+            {
+                Text = "Track <1",
+                Size = new System.Drawing.Size(62, 30),
+                Location = new System.Drawing.Point(155, 92)
+            };
+            trackForwardOneButton = new Button
+            {
+                Text = "Track 1>",
+                Size = new System.Drawing.Size(62, 30),
+                Location = new System.Drawing.Point(220, 92)
+            };
+
+            var tips = new ToolTip();
+            tips.SetToolTip(jumpStartButton, "Jump to the start of the tracked section");
+            tips.SetToolTip(jumpEndButton, "Jump to the end of the tracked section");
+            tips.SetToolTip(trackBackOneButton, "Track back one frame");
+            tips.SetToolTip(trackForwardOneButton, "Track forward one frame");
+
+            jumpStartButton.Click += (s, e) => JumpToTrackedEdge(false);
+            jumpEndButton.Click += (s, e) => JumpToTrackedEdge(true);
+            trackBackOneButton.Click += (s, e) => StartTracking(-1, true);
+            trackForwardOneButton.Click += (s, e) => StartTracking(1, true);
+
+            playbackPanel.Controls.Add(jumpStartButton);
+            playbackPanel.Controls.Add(jumpEndButton);
+            playbackPanel.Controls.Add(trackBackOneButton);
+            playbackPanel.Controls.Add(trackForwardOneButton);
+
+            var sensitivityLabel = new Label
+            {
+                Text = "Sensitivity",
+                AutoSize = true,
+                Location = new System.Drawing.Point(10, 192),
+                ForeColor = Color.White
+            };
+
+            trackPresetCombo = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Location = new System.Drawing.Point(80, 188),
+                Width = 100,
+                Enabled = false
+            };
+            trackPresetCombo.Items.AddRange(new object[] { "Strict", "Normal", "Tolerant", "Custom" });
+            trackPresetCombo.SelectedIndex = 1;
+
+            trackAdvancedButton = new Button
+            {
+                Text = "Advanced...",
+                Location = new System.Drawing.Point(188, 186),
+                Size = new System.Drawing.Size(90, 26),
+                Enabled = false
+            };
+
+            trackPresetCombo.SelectedIndexChanged += (s, e) =>
+            {
+                if (isUpdatingUi || selectedTracker == null || isTracking) return;
+
+                int idx = trackPresetCombo.SelectedIndex;
+
+                if (idx >= 0 && idx <= 2)
+                    selectedTracker.Tracking = TrackingSettings.FromPreset((TrackingPreset)idx);
+                else if (selectedTracker.Tracking.Preset != TrackingPreset.Custom)
+                {
+                    OpenTrackingAdvanced();      // picking "Custom" means "let me edit the values"
+                    return;
+                }
+
+                isUpdatingUi = true;
+                UpdateTrackingPanel();
+                isUpdatingUi = false;
+                CommitUndo("Change sensitivity");
+            };
+
+            trackAdvancedButton.Click += (s, e) => OpenTrackingAdvanced();
+
+            playbackPanel.Controls.Add(sensitivityLabel);
+            playbackPanel.Controls.Add(trackPresetCombo);
+            playbackPanel.Controls.Add(trackAdvancedButton);
+
             FormClosing += (s, e) =>
             {
                 if (!ConfirmDiscard())
@@ -653,6 +855,269 @@ namespace VideoCensor
             playbackTimer.Interval = 33;
             playbackTimer.Tick += PlaybackTimer_Tick;
             playbackTimer.Start();
+
+            commitTimer = new System.Windows.Forms.Timer { Interval = 700 };
+            commitTimer.Tick += (s, e) => CommitUndo(pendingLabel ?? "Edit");
+
+            timeline.EditCompleted += label => CommitUndo(label);
+            ArrangeInterface(mainLayout, propertiesPanel, timelinePanel, playbackPanel,
+    previousButton, nextButton);
+        }
+
+        private void ArrangeInterface(
+    TableLayoutPanel mainLayout, Panel propertiesPanel, Panel timelinePanel,
+    Panel playbackPanel, Button previousButton, Button nextButton)
+        {
+            mainLayout.SuspendLayout();
+
+            var tips = new ToolTip();
+            Color panelBack = Color.FromArgb(45, 45, 45);
+            Color captionColour = Color.FromArgb(170, 170, 170);
+
+            // ---------- right column: collapsible sections ----------
+            var regionsSection = new CollapsibleSection("Regions");
+            var settingsSection = new CollapsibleSection("Region settings");
+            var effectSection = new CollapsibleSection("Effect");
+            maskSection = new CollapsibleSection("Colour mask");
+
+            trackerList.Height = 130;
+            regionsSection.AddItem(trackerList);
+            deleteTrackerButton.Text = "Delete region";
+            regionsSection.AddItem(deleteTrackerButton, false);
+
+            regionsSection.AddCaption("Show effects in preview");
+            regionsSection.AddItem(showEffectsCombo);
+
+            settingsSection.AddCaption("Name");
+            settingsSection.AddItem(nameBox);
+
+            settingsSection.AddCaption("Type");
+            isUpdatingUi = true;
+            kindCombo.Items.Clear();
+            kindCombo.Items.AddRange(new object[]
+                { "Tracked - follows the object", "Fixed - stays where it is placed" });
+            kindCombo.SelectedIndex = 0;
+            isUpdatingUi = false;
+            settingsSection.AddItem(kindCombo);
+
+            enabledCheck.Text = "Enabled";
+            rotateCheck.Text = "Follow rotation";
+            scaleCheck.Text = "Follow size changes";
+            settingsSection.AddItem(enabledCheck, false);
+            settingsSection.AddItem(rotateCheck, false);
+            settingsSection.AddItem(scaleCheck, false);
+            settingsSection.AddItem(removeKeyframeButton, false);
+
+            mergeButton = new Button
+            {
+                Text = "Merge with other regions...",
+                AutoSize = true,
+                Enabled = false
+            };
+            mergeButton.Click += (s, e) => OpenMergeDialog();
+
+            mergeLabel = new Label
+            {
+                AutoSize = true,
+                MaximumSize = new System.Drawing.Size(280, 0),
+                ForeColor = Color.FromArgb(170, 170, 170)
+            };
+
+            settingsSection.AddItem(mergeButton, false);
+            settingsSection.AddItem(mergeLabel, false);
+
+            amountSlider.AutoSize = false; amountSlider.Height = 30;
+            opacitySlider.AutoSize = false; opacitySlider.Height = 30;
+            colourButton.Text = "Choose colour...";
+
+            effectSection.AddCaption("Effect type");
+            effectSection.AddItem(effectCombo);
+            effectSection.AddItem(amountLabel, false);
+            effectSection.AddItem(amountSlider);
+            effectSection.AddItem(colourButton, false);
+            effectSection.AddItem(opacityLabel, false);
+            effectSection.AddItem(opacitySlider);
+
+            maskHint = new Label
+            {
+                Text = "Choose an effect first. The colour mask limits where that effect applies.",
+                AutoSize = true,
+                MaximumSize = new System.Drawing.Size(280, 0),
+                ForeColor = Color.FromArgb(170, 170, 170),
+                Visible = false
+            };
+            maskSection.AddItem(maskHint, false);
+            maskSection.AddItem(maskPanel);
+            maskSection.Visible = false;
+
+            var stack = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                BackColor = panelBack
+            };
+            stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            foreach (CollapsibleSection s in new[] { regionsSection, settingsSection, effectSection, maskSection })
+            {
+                s.Dock = DockStyle.Fill;
+                stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                stack.Controls.Add(s, 0, stack.RowStyles.Count - 1);
+            }
+            stack.RowCount = stack.RowStyles.Count;
+
+            var rightScroll = new Panel
+            {
+                Dock = DockStyle.Fill,
+                AutoScroll = true,
+                BackColor = panelBack,
+                Margin = new Padding(5)
+            };
+            rightScroll.Controls.Add(stack);
+
+            // ---------- bottom-right: tracking controls ----------
+            trackBackButton.Text = "\u25C0 Back"; trackBackButton.Size = new System.Drawing.Size(75, 28);
+            trackForwardButton.Text = "Forward \u25B6"; trackForwardButton.Size = new System.Drawing.Size(85, 28);
+            stopTrackButton.Text = "Stop"; stopTrackButton.Size = new System.Drawing.Size(50, 28);
+            trackBackOneButton.Text = "\u25C0 Back"; trackBackOneButton.Size = new System.Drawing.Size(75, 28);
+            trackForwardOneButton.Text = "Forward \u25B6"; trackForwardOneButton.Size = new System.Drawing.Size(85, 28);
+            jumpStartButton.Text = "\u25C0 Section edge"; jumpStartButton.Size = new System.Drawing.Size(105, 28);
+            jumpEndButton.Text = "Section edge \u25B6"; jumpEndButton.Size = new System.Drawing.Size(105, 28);
+            markStopButton.Text = "Mark this frame"; markStopButton.Size = new System.Drawing.Size(130, 28);
+            trackPresetCombo.Width = 100;
+            trackAdvancedButton.Size = new System.Drawing.Size(90, 28);
+
+            tips.SetToolTip(trackBackButton, "Track backwards from this frame until the target is lost");
+            tips.SetToolTip(trackForwardButton, "Track forwards from this frame until the target is lost");
+            tips.SetToolTip(stopTrackButton, "Stop tracking (frames tracked so far are kept)");
+            tips.SetToolTip(trackBackOneButton, "Track back exactly one frame");
+            tips.SetToolTip(trackForwardOneButton, "Track forward exactly one frame");
+            tips.SetToolTip(jumpStartButton, "Jump to the previous edge of a tracked section");
+            tips.SetToolTip(jumpEndButton, "Jump to the next edge of a tracked section");
+            tips.SetToolTip(markStopButton, "Tracking will stop when it reaches this frame");
+
+            trackStatusLabel.AutoSize = false;
+            trackStatusLabel.AutoEllipsis = true;
+            trackStatusLabel.Size = new System.Drawing.Size(300, 20);
+            trackStatusLabel.Margin = new Padding(3, 6, 3, 3);
+
+            var rows = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false
+            };
+
+            Action<string, Control[]> addRow = (text, controls) =>
+            {
+                var f = new FlowLayoutPanel
+                {
+                    AutoSize = true,
+                    WrapContents = false,
+                    FlowDirection = FlowDirection.LeftToRight,
+                    Margin = new Padding(0)
+                };
+
+                f.Controls.Add(new Label
+                {
+                    Text = text,
+                    AutoSize = false,
+                    Size = new System.Drawing.Size(78, 28),
+                    TextAlign = ContentAlignment.MiddleLeft,
+                    ForeColor = captionColour,
+                    Margin = new Padding(3)
+                });
+
+                foreach (Control c in controls)
+                {
+                    c.Margin = new Padding(2);
+                    f.Controls.Add(c);
+                }
+
+                rows.Controls.Add(f);
+            };
+
+            addRow("Track:", new Control[] { trackBackButton, trackForwardButton, stopTrackButton });
+            addRow("One frame:", new Control[] { trackBackOneButton, trackForwardOneButton });
+            addRow("Jump to:", new Control[] { jumpStartButton, jumpEndButton });
+            addRow("Stop at:", new Control[] { markStopButton });
+            addRow("Sensitivity:", new Control[] { trackPresetCombo, trackAdvancedButton });
+
+            colourTrackButton = new Button
+            {
+                Text = "Colour: off",
+                Size = new System.Drawing.Size(150, 28),
+                Enabled = false
+            };
+            colourTrackButton.Click += (s, e) => OpenColourTracking();
+            tips.SetToolTip(colourTrackButton,
+                "Use the object's colour to help tracking (ignore a moving background, or follow a coloured object)");
+            addRow("Colour:", new Control[] { colourTrackButton });
+            rows.Controls.Add(trackStatusLabel);
+
+            var trackingPanel = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = panelBack,
+                AutoScroll = true,
+                Margin = new Padding(5),
+                Padding = new Padding(4)
+            };
+            trackingPanel.Controls.Add(rows);
+
+            // ---------- transport bar above the timeline ----------
+            previousButton.Text = "\u25C0 Frame"; previousButton.Size = new System.Drawing.Size(80, 32);
+            playButton.Size = new System.Drawing.Size(70, 32);
+            nextButton.Text = "Frame \u25B6"; nextButton.Size = new System.Drawing.Size(80, 32);
+            tips.SetToolTip(previousButton, "Previous frame");
+            tips.SetToolTip(playButton, "Play / pause");
+            tips.SetToolTip(nextButton, "Next frame");
+
+            timeLabel.Dock = DockStyle.None;
+            timeLabel.AutoSize = true;
+            timeLabel.Padding = Padding.Empty;
+            timeLabel.Margin = new Padding(14, 9, 3, 3);
+            frameCounter.Margin = new Padding(14, 9, 3, 3);
+
+            var transport = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = panelBack,
+                WrapContents = false,
+                Margin = new Padding(5, 0, 5, 0),
+                Padding = new Padding(4, 4, 4, 0)
+            };
+            transport.Controls.Add(previousButton);
+            transport.Controls.Add(playButton);
+            transport.Controls.Add(nextButton);
+            transport.Controls.Add(frameCounter);
+            transport.Controls.Add(timeLabel);
+
+            // ---------- re-arrange the main grid ----------
+            mainLayout.Controls.Remove(propertiesPanel);
+            mainLayout.Controls.Remove(playbackPanel);
+
+            mainLayout.ColumnStyles[1].Width = 330;
+
+            mainLayout.RowStyles.Clear();
+            mainLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
+            mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 250));
+            mainLayout.RowCount = 3;
+
+            mainLayout.SetCellPosition(timelinePanel, new TableLayoutPanelCellPosition(0, 2));
+            mainLayout.Controls.Add(transport, 0, 1);
+            mainLayout.Controls.Add(rightScroll, 1, 0);
+            mainLayout.SetRowSpan(rightScroll, 2);
+            mainLayout.Controls.Add(trackingPanel, 1, 2);
+
+            playbackPanel.Dispose();
+            propertiesPanel.Dispose();
+
+            mainLayout.ResumeLayout(true);
         }
 
         private void OpenVideo(object sender, EventArgs e)
@@ -674,6 +1139,7 @@ namespace VideoCensor
             ResetProjectState();
             projectPath = null;
             lastSavedSnapshot = Snapshot();
+            ResetUndo();
             UpdateTitle();
         }
 
@@ -1027,6 +1493,15 @@ namespace VideoCensor
             if (isTracking)
                 return;
 
+            if (pickingColour)
+            {
+                if (e.Button == MouseButtons.Left)
+                    PickColourAt(e.Location);
+                else
+                    SetPickMode(false);
+                return;
+            }
+
             if (e.Button != MouseButtons.Left || currentFrame == null ||
                 currentFrame.Empty())
                 return;
@@ -1173,6 +1648,22 @@ namespace VideoCensor
 
         private void VideoPreview_MouseUp(object sender, MouseEventArgs e)
         {
+            string label = null;
+
+            if (activeResizeHandle == 4) label = "Rotate region";
+            else if (activeResizeHandle >= 0) label = "Resize region";
+            else if (isMovingTracker) label = "Move region";
+            else if (isDrawingTracker) label = redefiningSelected ? "Add region block" : "New region";
+
+            VideoPreview_MouseUpCore(sender, e);
+
+            if (label != null)
+                CommitUndo(label);
+        }
+
+        private void VideoPreview_MouseUpCore(object sender, MouseEventArgs e)
+        {
+            UpdateRemoveKeyframeButton();
             timeline.Invalidate();
             if (activeResizeHandle >= 0)
             {
@@ -1220,6 +1711,7 @@ namespace VideoCensor
             if (redefine && selectedTracker != null)
             {
                 ApplyManualRegion(selectedTracker, currentFrameIndex, drawn);
+                UpdateRemoveKeyframeButton();
                 RefreshEffectPreview();
                 videoPreview.Invalidate();
                 return;
@@ -1231,12 +1723,11 @@ namespace VideoCensor
             {
                 Id = id,
                 Name = "Tracker " + id,
-                StartFrame = currentFrameIndex,
-                EndFrame = totalVideoFrames - 1,
                 Color = GetTrackerColor(id)
             };
 
             tracker.SetKeyframe(currentFrameIndex, drawn, KeyframeSource.Manual);
+            tracker.AddSectionAt(currentFrameIndex, totalVideoFrames - 1);
 
             trackers.Add(tracker);
             RefreshTrackerList();
@@ -1332,15 +1823,19 @@ namespace VideoCensor
             {
                 string hint;
 
-                if (selectedTracker == null)
-                    hint = "Drag on the video to create a new tracker";
+                //string kindWord = drawKind == RegionKind.Fixed ? "fixed" : "tracked";
+
+                if (pickingColour)
+                    hint = "Click on the video to pick a colour   (Esc to cancel)";
+                else if (selectedTracker == null)
+                    hint = "Drag on the video to create a new region";
                 else if (selectedTracker.Enabled &&
                          !selectedTracker.GetDisplayRegionAt(currentFrameIndex).HasValue)
-                    hint = "Drag to add a region to \"" + selectedTracker.Name +
-                           "\" on this frame   (Shift = new tracker)";
+                    hint = "Drag to add a block to \"" + selectedTracker.Name +
+                           "\" on this frame   (Shift = new region)";
                 else
                     hint = "Editing \"" + selectedTracker.Name +
-                           "\"   -   drag empty space to create a new tracker";
+                           "\"   -   drag empty space to create a new region";
 
                 using (var font = new Font("Segoe UI", 9f))
                 {
@@ -1356,9 +1851,17 @@ namespace VideoCensor
                 }
             }
         }
-
-        private async void StartTracking(int direction)
+        private async void StartTracking(int direction, bool singleFrame = false)
         {
+            if (isTracking || selectedTracker == null || currentVideo == null)
+                return;
+
+            if (selectedTracker.Kind == RegionKind.Fixed)
+            {
+                trackStatusLabel.Text = "Fixed regions aren't tracked";
+                return;
+            }
+
             TrackerRegion? start = selectedTracker.GetDisplayRegionAt(currentFrameIndex);
 
             if (!start.HasValue)
@@ -1384,6 +1887,9 @@ namespace VideoCensor
                                : trackStopFrame.Value < startFrame))
                 stop = trackStopFrame;
 
+            if (singleFrame)
+                stop = startFrame + direction;
+
             // Snapshot manual keyframes so the background thread never touches the tracker
             var keyframes = new HashSet<long>(
                 tracker.Frames
@@ -1393,6 +1899,12 @@ namespace VideoCensor
             bool trackRot = tracker.TrackRotation;
             bool trackScl = tracker.TrackScale;
 
+            TrackingSettings trackSettings = tracker.Tracking.Clone();   // the background thread gets its own copy
+            trackSettings.Sanitise();
+
+            ColourTrackingSettings colourSettings = tracker.ColourTrack.Clone();
+            colourSettings.Sanitise();
+
             trackingCts = new CancellationTokenSource();
             CancellationToken token = trackingCts.Token;
             SetTrackingUi(true);
@@ -1400,8 +1912,7 @@ namespace VideoCensor
             var progress = new Progress<TrackProgress>(p =>
             {
                 tracker.SetKeyframe(p.Frame, p.Region, KeyframeSource.Tracked);
-                if (p.Frame < tracker.StartFrame) tracker.StartFrame = p.Frame;
-                if (p.Frame > tracker.EndFrame) tracker.EndFrame = p.Frame;
+                tracker.ExtendSectionFrom(startFrame, p.Frame);
 
                 // Only some reports carry a preview image, which keeps the UI responsive
                 if (p.PreviewJpeg != null)
@@ -1419,7 +1930,7 @@ namespace VideoCensor
             {
                 result = await Task.Run(() => RegionTracker.Run(
       path, start.Value, startFrame, direction, stop,
-      keyframes, trackRot, trackScl, total, token, progress));
+      keyframes, trackRot, trackScl, trackSettings, singleFrame, colourSettings, total, token, progress));
             }
             catch (Exception ex)
             {
@@ -1433,10 +1944,11 @@ namespace VideoCensor
             }
 
             if (result.Reason == TrackStopReason.Lost)
-                ApplyLost(tracker, result.EventFrame, direction,
-                    tracker.GetRegionAt(result.LastGoodFrame) ?? start.Value);
+                ApplyLost(tracker, startFrame, result.EventFrame, direction,
+     tracker.GetRegionAt(result.LastGoodFrame) ?? start.Value);
 
-            trackStopFrame = null;
+            if (!singleFrame)
+                trackStopFrame = null;      // a single step shouldn't use up your stop marker
             trackingCts.Dispose();
             trackingCts = null;
             SetTrackingUi(false);
@@ -1450,7 +1962,10 @@ namespace VideoCensor
                     trackStatusLabel.Text = "Stopped at keyframe " + result.EventFrame;
                     break;
                 case TrackStopReason.ReachedStopFrame:
-                    trackStatusLabel.Text = "Reached stop frame";
+                    trackStatusLabel.Text = !singleFrame ? "Reached stop frame"
+                        : result.LastGoodFrame == startFrame
+                            ? "Couldn't follow the target to the next frame"
+                            : "Tracked 1 frame";
                     break;
                 case TrackStopReason.ReachedEnd:
                     trackStatusLabel.Text = "Reached end of video";
@@ -1474,29 +1989,28 @@ namespace VideoCensor
             SeekToFrame(result.Reason == TrackStopReason.Lost
                 ? result.EventFrame
                 : result.LastGoodFrame);
+            CommitUndo(singleFrame ? "Track one frame" : direction > 0 ? "Track forward" : "Track backward");
         }
 
-        private void ApplyLost(Tracker tracker, long lostFrame, int direction, TrackerRegion held)
+        private void ApplyLost(Tracker tracker, long fromFrame, long lostFrame,
+    int direction, TrackerRegion held)
         {
+            // The block must include the lost frame so its dashed box can be drawn
+            tracker.ExtendSectionFrom(fromFrame, lostFrame);
+
             long first = lostFrame;
 
             if (direction < 0)
             {
-                // Backwards: the lost span starts just after the nearest earlier data
-                long prevKey = -1;
-                foreach (long k in tracker.Frames.Keys)
-                    if (k < lostFrame && k > prevKey)
-                        prevKey = k;
+                // Backwards: the lost span starts just after the nearest earlier data in this block
+                TrackerSection sec = tracker.SectionAt(lostFrame);
+                long floor = sec != null ? sec.Start : 0;
 
-                if (prevKey >= 0)
-                    first = prevKey + 1;
+                while (first - 1 >= floor && !tracker.Frames.ContainsKey(first - 1))
+                    first--;
             }
 
             tracker.MarkLostRange(first, first, held);
-
-            // Make sure the lost frame is inside the active range so it can be drawn
-            if (first < tracker.StartFrame) tracker.StartFrame = first;
-            if (first > tracker.EndFrame) tracker.EndFrame = first;
         }
 
         private void SetTrackingUi(bool busy)
@@ -1508,7 +2022,13 @@ namespace VideoCensor
             markStopButton.Enabled = !busy;
             stopTrackButton.Enabled = busy;
             trackerList.Enabled = !busy;
+            trackBackOneButton.Enabled = !busy;
+            trackForwardOneButton.Enabled = !busy;
+            jumpStartButton.Enabled = !busy;
+            jumpEndButton.Enabled = !busy;
+
             UpdatePropertiesPanel();
+            UpdateUndoMenu();
         }
 
         private PointF VideoToControl(PointF p)
@@ -1663,6 +2183,7 @@ namespace VideoCensor
 
         private void SelectTracker(Tracker t)
         {
+            if (pickingColour) SetPickMode(false);
             selectedTracker = t;
             timeline.SelectedTracker = t;
             UpdatePropertiesPanel();
@@ -1689,7 +2210,14 @@ namespace VideoCensor
             trackerList.SelectedItem = selectedTracker;
 
             nameBox.Enabled = enabledCheck.Enabled = rotateCheck.Enabled =
-                scaleCheck.Enabled = deleteTrackerButton.Enabled = has && !isTracking;
+     scaleCheck.Enabled = deleteTrackerButton.Enabled =
+    nameBox.Enabled = enabledCheck.Enabled = rotateCheck.Enabled =
+    scaleCheck.Enabled = deleteTrackerButton.Enabled = has && !isTracking;
+
+            bool tracked = has && selectedTracker.Kind == RegionKind.Tracked;
+            rotateCheck.Enabled = scaleCheck.Enabled = tracked && !isTracking;
+            kindCombo.Enabled = has && !isTracking;
+            kindCombo.SelectedIndex = has ? (int)selectedTracker.Kind : 0;
 
             nameBox.Text = has ? selectedTracker.Name : "";
             enabledCheck.Checked = has && selectedTracker.Enabled;
@@ -1697,25 +2225,17 @@ namespace VideoCensor
             scaleCheck.Checked = has && selectedTracker.TrackScale;
 
             UpdateEffectPanel();
+            UpdateTrackingPanel();
+            UpdateMergePanel();
+            UpdateRemoveKeyframeButton();
             isUpdatingUi = false;
         }
 
-        // Manual region on a frame, extending the tracker's range if needed.
-        // Any skipped frames are marked lost rather than filled with a held region.
+        // Manual region on a frame. Outside every block, this starts a new block.
         private void ApplyManualRegion(Tracker t, long frame, TrackerRegion region)
         {
-            long oldStart = t.StartFrame, oldEnd = t.EndFrame;
-
-            if (frame > oldEnd)
-            {
-                if (frame > oldEnd + 1) t.MarkLostRange(oldEnd + 1, oldEnd + 1);
-                t.EndFrame = frame;
-            }
-            else if (frame < oldStart)
-            {
-                if (frame + 1 < oldStart) t.MarkLostRange(frame + 1, frame + 1);
-                t.StartFrame = frame;
-            }
+            if (!t.InAnySection(frame))
+                t.AddSectionAt(frame, totalVideoFrames - 1);
 
             t.SetKeyframe(frame, region, KeyframeSource.Manual);
         }
@@ -1775,6 +2295,10 @@ namespace VideoCensor
         {
             if (play && (videoCapture == null || currentFrame.Empty() || isTracking))
                 return;
+
+            // Pressing Play on the last frame starts again from the beginning
+            if (play && currentFrameIndex >= totalVideoFrames - 1)
+                SeekToFrame(0);
 
             bool was = isPlaying;
             isPlaying = play;
@@ -1902,6 +2426,7 @@ namespace VideoCensor
 
             videoPreview.Invalidate();
             videoPreview.Update();
+            UpdateRemoveKeyframeButton();
         }
 
         private void UpdateFrameBitmap()
@@ -1915,20 +2440,20 @@ namespace VideoCensor
 
             try
             {
-                foreach (Tracker t in trackers)
+                if (!pickingColour && showEffectsCombo.SelectedIndex != 2 &&
+     trackers.Any(t => t.Enabled && t.Effects.Count > 0))
                 {
-                    if (!ShouldShowEffects(t) || !t.IsSolidAt(currentFrameIndex))
-                        continue;
+                    composed = currentFrame.Clone();
 
-                    TrackerRegion? region = t.GetRegionAt(currentFrameIndex);
-                    if (!region.HasValue)
-                        continue;
+                    lastRenderHadEffects = EffectRenderer.ApplyTrackers(
+                        composed, trackers, currentFrameIndex,
+                        t => showEffectsCombo.SelectedIndex == 1 || t == selectedTracker);
 
-                    if (composed == null)
-                        composed = currentFrame.Clone();
-
-                    EffectRenderer.Apply(composed, region.Value, t.Effects);
-                    lastRenderHadEffects = true;
+                    if (!lastRenderHadEffects)
+                    {
+                        composed.Dispose();
+                        composed = null;
+                    }
                 }
 
                 Mat src = composed ?? currentFrame;
@@ -1965,6 +2490,89 @@ namespace VideoCensor
             }
         }
 
+        private void OpenMergeDialog()
+        {
+            if (selectedTracker == null || isTracking)
+                return;
+
+            using (var dlg = new MergeDialog(selectedTracker, trackers))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK)
+                    return;
+
+                SetMergeGroup(selectedTracker, dlg.CheckedTrackers);
+            }
+        }
+
+        private void SetMergeGroup(Tracker self, List<Tracker> chosen)
+        {
+            int id = self.MergeGroup;
+            if (chosen.Count > 0 && id == 0)
+                id = trackers.Max(t => t.MergeGroup) + 1;
+
+            // Everyone in this region's current group leaves it, then the chosen ones join
+            if (self.MergeGroup != 0)
+            {
+                int old = self.MergeGroup;
+                foreach (Tracker t in trackers.Where(t => t.MergeGroup == old).ToList())
+                    t.MergeGroup = 0;
+            }
+
+            if (chosen.Count > 0)
+            {
+                self.MergeGroup = id;
+                foreach (Tracker t in chosen)
+                    t.MergeGroup = id;
+            }
+
+            // A group of one is not a group
+            var lonely = trackers.Where(t => t.MergeGroup != 0)
+                .GroupBy(t => t.MergeGroup)
+                .Where(g => g.Count() == 1)
+                .Select(g => g.First())
+                .ToList();
+            foreach (Tracker t in lonely)
+                t.MergeGroup = 0;
+
+            RefreshEffectPreview();
+            UpdatePropertiesPanel();
+            timeline.Invalidate();
+            videoPreview.Invalidate();
+            CommitUndo("Change merged regions");
+        }
+
+        private void UpdateMergePanel()
+        {
+            if (mergeButton == null) return;
+
+            bool has = selectedTracker != null;
+            mergeButton.Enabled = has && !isTracking && trackers.Count > 1;
+
+            if (!has)
+            {
+                mergeLabel.Text = "";
+                return;
+            }
+
+            var others = selectedTracker.MergeGroup == 0
+                ? new List<Tracker>()
+                : trackers.Where(t => t.MergeGroup == selectedTracker.MergeGroup &&
+                                      t != selectedTracker).ToList();
+
+            if (others.Count == 0)
+            {
+                mergeLabel.Text = "Not merged. Each region applies its own effect.";
+                return;
+            }
+
+            Tracker lead = trackers.FirstOrDefault(
+                t => t.MergeGroup == selectedTracker.MergeGroup && t.Enabled && t.Effects.Count > 0);
+
+            mergeLabel.Text = "Merged with: " + string.Join(", ", others.Select(t => t.Name)) + ". " +
+                (lead != null ? "The group uses the effect of \"" + lead.Name + "\"."
+                              : "None of them has an effect yet.");
+        }
+
         private void ReportDecodeFailure(long target)
         {
             MessageBox.Show(
@@ -1982,13 +2590,21 @@ namespace VideoCensor
 
         private bool ShouldShowEffects(Tracker t)
         {
-            if (t == null || !t.Enabled || t.Effects.Count == 0)
+            if (pickingColour || t == null || !t.Enabled)
+                return false;
+
+            // A merged region shows the group's effect even if its own list is empty
+            bool hasEffects = t.Effects.Count > 0 ||
+                (t.MergeGroup > 0 &&
+                 trackers.Any(m => m.MergeGroup == t.MergeGroup && m.Effects.Count > 0));
+
+            if (!hasEffects)
                 return false;
 
             switch (showEffectsCombo.SelectedIndex)
             {
-                case 1: return true;                 // all
-                case 2: return false;                // off
+                case 1: return true;                  // all
+                case 2: return false;                 // off
                 default: return t == selectedTracker; // selected only
             }
         }
@@ -2016,6 +2632,7 @@ namespace VideoCensor
         // Call with isUpdatingUi already true
         private void UpdateEffectPanel()
         {
+            UpdateMaskPanel();
             EffectLayer fx = CurrentEffect;
             bool on = fx != null;
             bool solid = on && fx.Type == EffectType.SolidColour;
@@ -2042,16 +2659,60 @@ namespace VideoCensor
             UpdateEffectLabels(fx);
         }
 
-        private void LayoutPropertiesPanel(Panel p)
-        {
-            int w = Math.Max(120, p.ClientSize.Width - 24);   // 10px left, 14px right
 
-            trackerList.Width = w;
-            nameBox.Width = w;
-            effectCombo.Width = w;
-            amountSlider.Width = w;
-            opacitySlider.Width = w;
-            showEffectsCombo.Width = Math.Max(80, p.ClientSize.Width - showEffectsCombo.Left - 14);
+
+        // Call with isUpdatingUi already true
+        private void UpdateMaskPanel()
+        {
+            EffectLayer fx = CurrentEffect;
+            maskPanel.Bind(fx);
+
+            if (maskSection != null)
+                maskSection.Visible = selectedTracker != null;
+
+            if (maskHint != null)
+                maskHint.Visible = selectedTracker != null && fx == null;
+        }
+
+
+        private void SetPickMode(bool on)
+        {
+            if (pickingColour == on) return;
+
+            pickingColour = on;
+            videoPreview.Cursor = on ? Cursors.Cross : Cursors.Default;
+
+            if (maskPanel != null)
+                maskPanel.SetPicking(on);
+
+            RefreshEffectPreview();       // effects are hidden while picking, restored afterwards
+            videoPreview.Invalidate();
+        }
+
+        // Samples the ORIGINAL decoded frame (no effects, no outlines), averaging a 3x3 patch
+        private void PickColourAt(System.Drawing.Point location)
+        {
+            SetPickMode(false);
+
+            if (currentFrame == null || currentFrame.Empty() ||
+                !GetVideoDisplayRect().Contains(location))
+                return;
+
+            PointF p = ControlToVideo(location);
+            int x = Math.Clamp((int)p.X, 0, currentFrame.Width - 1);
+            int y = Math.Clamp((int)p.Y, 0, currentFrame.Height - 1);
+
+            int x0 = Math.Max(0, x - 1), y0 = Math.Max(0, y - 1);
+            int x1 = Math.Min(currentFrame.Width - 1, x + 1);
+            int y1 = Math.Min(currentFrame.Height - 1, y + 1);
+
+            using (var patch = new Mat(currentFrame,
+                new OpenCvSharp.Rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1)))
+            {
+                Scalar m = Cv2.Mean(patch);       // BGR order
+                maskPanel.AddColour(Color.FromArgb(
+                    (int)Math.Round(m.Val2), (int)Math.Round(m.Val1), (int)Math.Round(m.Val0)));
+            }
         }
 
         private ToolStripMenuItem MakeMenuItem(string text, Keys shortcut, EventHandler handler)
@@ -2060,6 +2721,409 @@ namespace VideoCensor
             if (shortcut != Keys.None)
                 item.ShortcutKeys = shortcut;
             return item;
+        }
+
+        private void ExportVideo()
+        {
+            if (currentVideo == null)
+            {
+                MessageBox.Show("Open a video first.");
+                return;
+            }
+
+            if (isTracking)
+            {
+                MessageBox.Show("Wait for tracking to finish before exporting.");
+                return;
+            }
+
+            SetPlaying(false);
+
+            // The dialog is modal, so trackers can't be edited while the export thread reads them
+            using (var dlg = new ExportDialog(currentVideo.FilePath, trackers, totalVideoFrames))
+                dlg.ShowDialog(this);
+        }
+
+        private void OpenTrackingAdvanced()
+        {
+            if (selectedTracker == null || isTracking)
+                return;
+
+            using (var dlg = new TrackingSettingsDialog(selectedTracker.Tracking, selectedTracker.Name))
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    TrackingSettings result = dlg.Result;
+                    result.Sanitise();
+                    result.Preset = result.DetectPreset();   // matching a preset shows its name
+                    selectedTracker.Tracking = result;
+                }
+            }
+
+            isUpdatingUi = true;
+            UpdateTrackingPanel();
+            isUpdatingUi = false;
+            CommitUndo("Change tracking settings");
+        }
+
+        // Call with isUpdatingUi already true
+        private void UpdateTrackingPanel()
+        {
+            bool has = selectedTracker != null;
+
+            trackPresetCombo.Enabled = trackAdvancedButton.Enabled =
+    has && !isTracking && selectedTracker.Kind == RegionKind.Tracked;
+            trackPresetCombo.SelectedIndex = has ? (int)selectedTracker.Tracking.Preset : 1;
+
+            if (colourTrackButton != null)
+            {
+                colourTrackButton.Enabled =
+                    has && !isTracking && selectedTracker.Kind == RegionKind.Tracked;
+
+                string mode = "off";
+                if (has && selectedTracker.ColourTrack.Mode == ColourTrackMode.FollowColour) mode = "follow";
+                if (has && selectedTracker.ColourTrack.Mode == ColourTrackMode.ColourBlob) mode = "blob";
+                colourTrackButton.Text = "Colour: " + mode;
+            }
+        }
+
+        private void OpenColourTracking()
+        {
+            if (selectedTracker == null || isTracking ||
+                currentFrame == null || currentFrame.Empty())
+                return;
+
+            using (Bitmap frameCopy = CurrentFrameAsBitmap())
+            using (var dlg = new ColourTrackingDialog(
+                selectedTracker.ColourTrack, frameCopy, selectedTracker.Name))
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    ColourTrackingSettings result = dlg.Result;
+                    result.Sanitise();
+                    selectedTracker.ColourTrack = result;
+                    CommitUndo("Change colour tracking");
+                }
+            }
+
+            isUpdatingUi = true;
+            UpdateTrackingPanel();
+            isUpdatingUi = false;
+        }
+
+        // The decoded frame exactly as in the file: no effects, no outlines
+        private Bitmap CurrentFrameAsBitmap()
+        {
+            int w = currentFrame.Width, h = currentFrame.Height;
+            var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
+
+            BitmapData bd = bmp.LockBits(new System.Drawing.Rectangle(0, 0, w, h),
+                ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                var row = new byte[w * 3];
+                long step = currentFrame.Step();
+
+                for (int y = 0; y < h; y++)
+                {
+                    Marshal.Copy(IntPtr.Add(currentFrame.Data, (int)(y * step)), row, 0, row.Length);
+                    Marshal.Copy(row, 0, IntPtr.Add(bd.Scan0, y * bd.Stride), row.Length);
+                }
+            }
+            finally
+            {
+                bmp.UnlockBits(bd);
+            }
+
+            return bmp;
+        }
+
+        private void JumpToTrackedEdge(bool forward)
+        {
+            if (isTracking || selectedTracker == null || currentVideo == null)
+                return;
+
+            long? target = FindTrackedEdge(selectedTracker, currentFrameIndex, forward);
+
+            if (target.HasValue)
+                SeekToFrame(target.Value);
+            else
+                trackStatusLabel.Text = forward
+                    ? "No further tracked section ahead"
+                    : "No earlier tracked section";
+        }
+
+        // Edges of contiguous runs of real (non-lost) frames
+        // Nearest edge (start or end of a run of real frames) in the given direction
+        private static long? FindTrackedEdge(Tracker t, long from, bool forward)
+        {
+            var set = new HashSet<long>(
+                t.Frames
+                   .Where(kv => !kv.Value.Lost && t.InAnySection(kv.Key))
+                    .Select(kv => kv.Key));
+
+            var edges = set
+                .Where(f => !set.Contains(f - 1) || !set.Contains(f + 1))
+                .OrderBy(f => f)
+                .ToList();
+
+            if (forward)
+            {
+                foreach (long f in edges)
+                    if (f > from) return f;
+            }
+            else
+            {
+                for (int i = edges.Count - 1; i >= 0; i--)
+                    if (edges[i] < from) return edges[i];
+            }
+
+            return null;
+        }
+
+        private void RemoveKeyframeAtCurrentFrame()
+        {
+            if (selectedTracker == null || isTracking)
+                return;
+
+            Tracker t = selectedTracker;
+
+            if (!t.Frames.TryGetValue(currentFrameIndex, out TrackerFrame fr) ||
+                fr.Lost || fr.Source != KeyframeSource.Manual)
+            {
+                trackStatusLabel.Text = "No keyframe on this frame";
+                return;
+            }
+
+            TrackerSection sec = t.SectionAt(currentFrameIndex);
+            bool hasEarlier = sec != null &&
+                t.Frames.Keys.Any(k => k < currentFrameIndex && k >= sec.Start);
+
+            if (!hasEarlier)
+            {
+                trackStatusLabel.Text = "First keyframe: move the start grip or delete the tracker";
+                return;
+            }
+
+            t.Frames.Remove(currentFrameIndex);
+            trackStatusLabel.Text = "Keyframe removed";
+
+            RefreshEffectPreview();
+            timeline.Invalidate();
+            videoPreview.Invalidate();
+            UpdateRemoveKeyframeButton();
+            CommitUndo("Remove keyframe");
+        }
+
+        private bool CanRemoveKeyframe(Tracker t, long frame)
+        {
+            TrackerSection sec = t.SectionAt(frame);
+
+            return sec != null
+                && t.Frames.TryGetValue(frame, out TrackerFrame fr)
+                && !fr.Lost
+                && fr.Source == KeyframeSource.Manual
+                && t.Frames.Keys.Any(k => k < frame && k >= sec.Start);
+        }
+
+        private void UpdateRemoveKeyframeButton()
+        {
+            if (removeKeyframeButton == null) return;
+
+            removeKeyframeButton.Enabled = selectedTracker != null && !isTracking &&
+                CanRemoveKeyframe(selectedTracker, currentFrameIndex);
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.Delete && removeKeyframeButton != null &&
+                removeKeyframeButton.Enabled &&
+                !(ActiveControl is TextBoxBase) && !(ActiveControl is ComboBox))
+            {
+                RemoveKeyframeAtCurrentFrame();
+                return true;
+            }
+
+            if (!(ActiveControl is TextBoxBase))
+            {
+                if (keyData == (Keys.Control | Keys.Z))
+                {
+                    UndoAction();
+                    return true;
+                }
+
+                if (keyData == (Keys.Control | Keys.Y) ||
+                    keyData == (Keys.Control | Keys.Shift | Keys.Z))
+                {
+                    RedoAction();
+                    return true;
+                }
+            }
+
+            if (keyData == Keys.Escape && pickingColour)
+            {
+                SetPickMode(false);
+                return true;
+            }
+
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private void SplitBlockAtPlayhead(Tracker t)
+        {
+            if (isTracking) return;
+
+            if (!t.SplitSectionAt(currentFrameIndex))
+            {
+                trackStatusLabel.Text = "Can't split here";
+                return;
+            }
+
+            AfterBlockEdit();
+            CommitUndo("Split block");
+        }
+
+        private void DeleteBlock(Tracker t, TrackerSection sec)
+        {
+            if (isTracking || sec == null) return;
+
+            DialogResult r = MessageBox.Show(
+                "Delete this block and its tracking data (frames " + sec.Start + " to " + sec.End + ")?",
+                "Delete block", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+
+            if (r != DialogResult.Yes) return;
+
+            t.DeleteSection(sec);
+            AfterBlockEdit();
+            CommitUndo("Delete block");
+        }
+
+        private void AfterBlockEdit()
+        {
+            RefreshEffectPreview();
+            UpdateRemoveKeyframeButton();
+            timeline.Invalidate();
+            videoPreview.Invalidate();
+        }
+
+        // Only the regions are undoable
+        private string CaptureState()
+        {
+            return ProjectFile.Serialize(new ProjectData { Trackers = trackers });
+        }
+
+        private void ResetUndo()
+        {
+            commitTimer.Stop();
+            pendingLabel = null;
+            history.Reset(CaptureState());
+            UpdateUndoMenu();
+        }
+
+        // Call after an edit has finished. Does nothing if the state didn't change.
+        private void CommitUndo(string label)
+        {
+            commitTimer.Stop();
+            pendingLabel = null;
+
+            if (currentVideo == null || restoring || isTracking)
+                return;
+
+            if (history.Commit(CaptureState(), label))
+                UpdateUndoMenu();
+        }
+
+        // For continuous edits (sliders, typing): commits once you pause
+        private void ScheduleCommit(string label)
+        {
+            pendingLabel = label;
+            commitTimer.Stop();
+            commitTimer.Start();
+        }
+
+        private void FlushPendingCommit()
+        {
+            if (commitTimer.Enabled)
+                CommitUndo(pendingLabel ?? "Edit");
+        }
+
+        private void UpdateUndoMenu()
+        {
+            if (undoItem == null) return;
+
+            undoItem.Enabled = history.CanUndo && !isTracking;
+            redoItem.Enabled = history.CanRedo && !isTracking;
+            undoItem.Text = history.CanUndo ? "Undo " + history.UndoLabel : "Undo";
+            redoItem.Text = history.CanRedo ? "Redo " + history.RedoLabel : "Redo";
+        }
+
+        private void UndoAction()
+        {
+            if (isTracking || currentVideo == null) return;
+
+            FlushPendingCommit();
+
+            string state = history.Undo();
+            if (state == null)
+            {
+                trackStatusLabel.Text = "Nothing to undo";
+                return;
+            }
+
+            RestoreState(state);
+            trackStatusLabel.Text = "Undid: " + history.RedoLabel;
+        }
+
+        private void RedoAction()
+        {
+            if (isTracking || currentVideo == null) return;
+
+            FlushPendingCommit();
+
+            string state = history.Redo();
+            if (state == null)
+            {
+                trackStatusLabel.Text = "Nothing to redo";
+                return;
+            }
+
+            RestoreState(state);
+            trackStatusLabel.Text = "Redid: " + history.UndoLabel;
+        }
+
+        private void RestoreState(string json)
+        {
+            restoring = true;
+
+            try
+            {
+                ProjectData data = ProjectFile.Parse(json);
+                int selectedId = selectedTracker != null ? selectedTracker.Id : -1;
+
+                trackers.Clear();                // the timeline shares this list, so never reassign it
+                trackers.AddRange(data.Trackers);
+
+                // IDs never go backwards, so a new region can't reuse a colour/name of an undone one
+                foreach (Tracker t in trackers)
+                    nextTrackerId = Math.Max(nextTrackerId, t.Id + 1);
+
+                selectedTracker = trackers.FirstOrDefault(t => t.Id == selectedId);
+                timeline.SelectedTracker = selectedTracker;
+
+                RefreshTrackerList();
+                UpdatePropertiesPanel();
+
+                if (currentFrame != null && !currentFrame.Empty())
+                    UpdateFrameBitmap();
+
+                UpdateUndoMenu();
+                timeline.Invalidate();
+                videoPreview.Invalidate();
+            }
+            finally
+            {
+                restoring = false;
+            }
         }
 
     }

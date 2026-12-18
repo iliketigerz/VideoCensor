@@ -1,10 +1,11 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
 using System.Windows.Forms;
-using System.ComponentModel;
+using static VideoCensor.TrackerRegion;
 
 namespace VideoCensor
 {
@@ -25,6 +26,7 @@ namespace VideoCensor
         private int scrollY;
         private DragMode drag;
         private Tracker dragTracker;
+        private TrackerSection dragSection;
         private Tracker selected;
 
         [Browsable(false), DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -62,6 +64,11 @@ namespace VideoCensor
         public event Action<long> FrameRequested;
         public event Action<Tracker> TrackerSelected;
         public event Action TrackerChanged;
+
+        public event Action<Tracker> SplitRequested;
+        public event Action<Tracker, TrackerSection> DeleteBlockRequested;
+
+        public event Action<string> EditCompleted;
 
         public TimelineControl()
         {
@@ -156,24 +163,32 @@ namespace VideoCensor
         private static List<Seg> BuildSegments(Tracker t)
         {
             var segs = new List<Seg>();
-            var keys = t.Frames.Keys
-                .Where(k => k >= t.StartFrame && k <= t.EndFrame)
-                .OrderBy(k => k)
-                .ToList();
 
-            for (int i = 0; i < keys.Count; i++)
+            foreach (TrackerSection sec in t.Sections)
             {
-                long f = keys[i];
-                long next = i + 1 < keys.Count ? keys[i + 1] : t.EndFrame + 1;
+                var keys = t.Frames.Keys
+                    .Where(k => k >= sec.Start && k <= sec.End)
+                    .OrderBy(k => k)
+                    .ToList();
 
-                if (t.Frames[f].Lost)
+                for (int i = 0; i < keys.Count; i++)
                 {
-                    AddSeg(segs, f, next - 1, SegState.Lost);
-                }
-                else
-                {
-                    AddSeg(segs, f, f, SegState.Solid);
-                    AddSeg(segs, f + 1, next - 1, SegState.Held);
+                    long f = keys[i];
+                    long next = i + 1 < keys.Count ? keys[i + 1] : sec.End + 1;
+
+                    if (t.Frames[f].Lost)
+                    {
+                        AddSeg(segs, f, next - 1, SegState.Lost);
+                    }
+                    else if (t.Kind == RegionKind.Fixed)
+                    {
+                        AddSeg(segs, f, next - 1, SegState.Solid);   // fixed regions are solid across the block
+                    }
+                    else
+                    {
+                        AddSeg(segs, f, f, SegState.Solid);
+                        AddSeg(segs, f + 1, next - 1, SegState.Held);
+                    }
                 }
             }
 
@@ -230,7 +245,7 @@ namespace VideoCensor
             })
             using (var tb = new SolidBrush(t.Enabled ? ForeColor : Color.Gray))
             {
-                g.DrawString(t.Name, Font, tb,
+                g.DrawString(t.Kind == RegionKind.Fixed ? t.Name + " (fixed)" : t.Name, Font, tb,
                     new RectangleF(24, y + 5, LabelWidth - 28, LaneHeight - 6), sf);
             }
 
@@ -240,11 +255,16 @@ namespace VideoCensor
             using (var lane = new SolidBrush(sel ? Color.FromArgb(52, 52, 68) : Color.FromArgb(38, 38, 38)))
                 g.FillRectangle(lane, LabelWidth, y, TrackWidth + 1, LaneHeight - 1);
 
-            float x0 = FrameToX(t.StartFrame);
-            float x1 = FrameToX(t.EndFrame + 1);
-
+            // Block backgrounds
             using (var range = new SolidBrush(Color.FromArgb(30, 255, 255, 255)))
-                g.FillRectangle(range, x0, y + 2, Math.Max(2f, x1 - x0), LaneHeight - 5);
+            {
+                foreach (TrackerSection sec in t.Sections)
+                {
+                    float sx0 = FrameToX(sec.Start);
+                    float sx1 = FrameToX(sec.End + 1);
+                    g.FillRectangle(range, sx0, y + 2, Math.Max(2f, sx1 - sx0), LaneHeight - 5);
+                }
+            }
 
             Color baseCol = t.Enabled ? t.Color : Color.FromArgb(110, 110, 110);
 
@@ -272,7 +292,7 @@ namespace VideoCensor
             foreach (var kv in t.Frames)
             {
                 if (kv.Value.Lost || kv.Value.Source != KeyframeSource.Manual) continue;
-                if (kv.Key < t.StartFrame || kv.Key > t.EndFrame) continue;
+                if (!t.InAnySection(kv.Key)) continue;
 
                 float cx = FrameToX(kv.Key + 0.5);
                 float cy = y + LaneHeight / 2f;
@@ -280,18 +300,23 @@ namespace VideoCensor
 
                 var pts = new[]
                 {
-                    new PointF(cx, cy - 6), new PointF(cx + 6, cy),
-                    new PointF(cx, cy + 6), new PointF(cx - 6, cy)
-                };
+            new PointF(cx, cy - 6), new PointF(cx + 6, cy),
+            new PointF(cx, cy + 6), new PointF(cx - 6, cy)
+        };
                 g.FillPolygon(Brushes.White, pts);
                 g.DrawPolygon(Pens.Black, pts);
             }
 
-            // Start / end grips
+            // Start / end grips for every block
             using (var grip = new SolidBrush(sel ? Color.White : Color.Silver))
             {
-                g.FillRectangle(grip, x0, y + 2, 4, LaneHeight - 5);
-                g.FillRectangle(grip, x1 - 4, y + 2, 4, LaneHeight - 5);
+                foreach (TrackerSection sec in t.Sections)
+                {
+                    float gx0 = FrameToX(sec.Start);
+                    float gx1 = FrameToX(sec.End + 1);
+                    g.FillRectangle(grip, gx0, y + 2, 4, LaneHeight - 5);
+                    g.FillRectangle(grip, gx1 - 4, y + 2, 4, LaneHeight - 5);
+                }
             }
 
             using (var sep = new Pen(Color.FromArgb(20, 20, 20)))
@@ -368,14 +393,23 @@ namespace VideoCensor
             return i >= 0 && i < Trackers.Count ? Trackers[i] : null;
         }
 
-        private DragMode GripAt(Tracker t, int x)
+        // Nearest grip of any block within reach of x
+        private bool FindGrip(Tracker t, int x, out TrackerSection sec, out DragMode mode)
         {
-            float x0 = FrameToX(t.StartFrame);
-            float x1 = FrameToX(t.EndFrame + 1);
+            sec = null;
+            mode = DragMode.None;
+            float best = GripHit + 0.5f;
 
-            if (Math.Abs(x - x1) <= GripHit) return DragMode.End;
-            if (Math.Abs(x - x0) <= GripHit) return DragMode.Start;
-            return DragMode.None;
+            foreach (TrackerSection s in t.Sections)
+            {
+                float dEnd = Math.Abs(x - FrameToX(s.End + 1));
+                float dStart = Math.Abs(x - FrameToX(s.Start));
+
+                if (dEnd < best) { best = dEnd; sec = s; mode = DragMode.End; }
+                if (dStart < best) { best = dStart; sec = s; mode = DragMode.Start; }
+            }
+
+            return sec != null;
         }
 
         private void Request(long frame)
@@ -384,9 +418,41 @@ namespace VideoCensor
             FrameRequested?.Invoke(frame);
         }
 
+        private void ShowLaneMenu(MouseEventArgs e)
+        {
+            Tracker t = LaneAt(e.Y);
+            if (t == null || e.X < LabelWidth)
+                return;
+
+            if (t != selected)
+                TrackerSelected?.Invoke(t);
+
+            TrackerSection under = t.SectionAt(XToFrame(e.X));
+            TrackerSection atPlayhead = t.SectionAt(currentFrame);
+
+            var menu = new ContextMenuStrip();
+
+            var split = menu.Items.Add("Split block at playhead");
+            split.Enabled = atPlayhead != null && currentFrame > atPlayhead.Start;
+            split.Click += (s, a) => SplitRequested?.Invoke(t);
+
+            var del = menu.Items.Add("Delete this block");
+            del.Enabled = under != null;
+            del.Click += (s, a) => DeleteBlockRequested?.Invoke(t, under);
+
+            menu.Closed += (s, a) => BeginInvoke(new Action(menu.Dispose));
+            menu.Show(this, e.Location);
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
+
+            if (e.Button == MouseButtons.Right && !ReadOnly && totalFrames > 0)
+            {
+                ShowLaneMenu(e);
+                return;
+            }
 
             if (e.Button != MouseButtons.Left || totalFrames <= 0)
                 return;
@@ -414,20 +480,33 @@ namespace VideoCensor
                     t.Enabled = !t.Enabled;
                     TrackerChanged?.Invoke();
                     Invalidate();
+                    EditCompleted?.Invoke("Toggle region");
                 }
                 return;
             }
 
-            DragMode grip = GripAt(t, e.X);
-            if (grip != DragMode.None && !ReadOnly)
+            if (!ReadOnly && FindGrip(t, e.X, out TrackerSection gripSec, out DragMode gripMode))
             {
-                drag = grip;
+                drag = gripMode;
                 dragTracker = t;
+                dragSection = gripSec;
                 return;
             }
 
             drag = DragMode.Scrub;
-            Request(XToFrame(e.X));
+
+            long frame = XToFrame(e.X);
+            float best = 7f;
+            foreach (var kv in t.Frames)
+            {
+                if (kv.Value.Lost || kv.Value.Source != KeyframeSource.Manual) continue;
+                if (!t.InAnySection(kv.Key)) continue;
+
+                float d = Math.Abs(e.X - FrameToX(kv.Key + 0.5));
+                if (d <= best) { best = d; frame = kv.Key; }
+            }
+
+            Request(frame);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -442,19 +521,26 @@ namespace VideoCensor
                 return;
             }
 
-            if (drag == DragMode.Start && dragTracker != null)
+            if ((drag == DragMode.Start || drag == DragMode.End) &&
+     dragTracker != null && dragSection != null)
             {
-                dragTracker.StartFrame = Math.Min(XToBoundary(e.X), dragTracker.EndFrame);
-                Invalidate();
-                TrackerChanged?.Invoke();
-                return;
-            }
+                var secs = dragTracker.Sections;
+                int idx = secs.IndexOf(dragSection);
 
-            if (drag == DragMode.End && dragTracker != null)
-            {
-                dragTracker.EndFrame = Math.Max(
-                    Math.Min(XToBoundary(e.X) - 1, totalFrames - 1),
-                    dragTracker.StartFrame);
+                if (drag == DragMode.Start)
+                {
+                    long minStart = idx > 0 ? secs[idx - 1].End + 1 : 0;
+                    dragSection.Start = Math.Max(minStart,
+                        Math.Min(XToBoundary(e.X), dragSection.End));
+                }
+                else
+                {
+                    long maxEnd = idx < secs.Count - 1 ? secs[idx + 1].Start - 1 : totalFrames - 1;
+                    dragSection.End = Math.Max(dragSection.Start,
+                        Math.Min(XToBoundary(e.X) - 1, maxEnd));
+                }
+
+                dragTracker.SyncExtent();
                 Invalidate();
                 TrackerChanged?.Invoke();
                 return;
@@ -462,15 +548,22 @@ namespace VideoCensor
 
             Tracker t = LaneAt(e.Y);
             Cursor = (t != null && e.X >= LabelWidth && !ReadOnly &&
-                      GripAt(t, e.X) != DragMode.None)
+                      FindGrip(t, e.X, out _, out _))
                 ? Cursors.SizeWE : Cursors.Default;
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+
+            bool resized = drag == DragMode.Start || drag == DragMode.End;
+
             drag = DragMode.None;
             dragTracker = null;
+            dragSection = null;
+
+            if (resized)
+                EditCompleted?.Invoke("Resize block");
         }
 
         protected override void OnMouseDoubleClick(MouseEventArgs e)

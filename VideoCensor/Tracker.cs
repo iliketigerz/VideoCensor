@@ -1,6 +1,8 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json.Serialization;
+using static VideoCensor.TrackerRegion;
 
 namespace VideoCensor
 {
@@ -16,6 +18,8 @@ namespace VideoCensor
         public float Height { get; set; }
         public float Rotation { get; set; }   // degrees, clockwise
         public RegionShape Shape { get; set; }
+
+        public enum RegionKind { Tracked, Fixed }
 
         public static TrackerRegion FromRect(float x, float y, float w, float h) =>
             new TrackerRegion
@@ -63,6 +67,12 @@ namespace VideoCensor
         public bool Lost { get; set; }
     }
 
+    public class TrackerSection
+    {
+        public long Start { get; set; }
+        public long End { get; set; }
+    }
+
     public class Tracker
     {
         public int Id { get; set; }
@@ -77,6 +87,17 @@ namespace VideoCensor
 
         public List<EffectLayer> Effects { get; set; } = new List<EffectLayer>();
 
+        public TrackingSettings Tracking { get; set; } = new TrackingSettings();
+
+        // Blocks on the timeline, kept sorted. StartFrame/EndFrame remain as the overall extent.
+        public List<TrackerSection> Sections { get; set; } = new List<TrackerSection>();
+
+        public ColourTrackingSettings ColourTrack { get; set; } = new ColourTrackingSettings();
+
+        public int MergeGroup { get; set; }      // 0 = not merged; regions sharing a number are merged
+
+        public RegionKind Kind { get; set; } = RegionKind.Tracked;
+
         // Frame number -> data for that frame. Frames with no entry
         // hold whatever the nearest earlier entry says.
         public Dictionary<long, TrackerFrame> Frames { get; set; } =
@@ -89,19 +110,20 @@ namespace VideoCensor
             set => ColorArgb = value.ToArgb();
         }
 
-        public bool IsActiveAt(long frame) =>
-            Enabled && frame >= StartFrame && frame <= EndFrame;
+        public bool IsActiveAt(long frame) { return Enabled && SectionAt(frame) != null; }
 
         // True if this exact frame has its own seed/tracked/lost entry
         public bool HasDataAt(long frame) => Frames.ContainsKey(frame);
 
-        // Null if inactive, before any data, or in a lost gap
+
+        // Null if inactive, before any data in this block, or in a lost gap
         public TrackerRegion? GetRegionAt(long frame)
         {
-            if (!IsActiveAt(frame) || Frames.Count == 0)
+            TrackerSection sec = Enabled ? SectionAt(frame) : null;
+            if (sec == null || Frames.Count == 0)
                 return null;
 
-            for (long f = frame; f >= StartFrame; f--)
+            for (long f = frame; f >= sec.Start; f--)
             {
                 if (Frames.TryGetValue(f, out TrackerFrame data))
                     return data.Lost ? (TrackerRegion?)null : data.Region;
@@ -110,14 +132,14 @@ namespace VideoCensor
             return null;
         }
 
-        // For editing and drawing: like GetRegionAt, but a lost frame still returns
-        // the region where tracking stopped. Null if there is genuinely nothing to show.
+        // For drawing and editing: a lost frame still returns where tracking stopped
         public TrackerRegion? GetDisplayRegionAt(long frame)
         {
-            if (!IsActiveAt(frame) || Frames.Count == 0)
+            TrackerSection sec = Enabled ? SectionAt(frame) : null;
+            if (sec == null || Frames.Count == 0)
                 return null;
 
-            for (long f = frame; f >= StartFrame; f--)
+            for (long f = frame; f >= sec.Start; f--)
             {
                 if (Frames.TryGetValue(f, out TrackerFrame data))
                 {
@@ -130,9 +152,87 @@ namespace VideoCensor
             return null;
         }
 
+        // Sorts and merges overlapping blocks (and touching ones if asked)
+        public void Normalize(bool mergeTouching)
+        {
+            Sections.Sort((a, b) => a.Start.CompareTo(b.Start));
+
+            int i = 0;
+            while (i < Sections.Count - 1)
+            {
+                TrackerSection a = Sections[i], b = Sections[i + 1];
+                if (b.Start <= a.End + (mergeTouching ? 1 : 0))
+                {
+                    a.End = Math.Max(a.End, b.End);
+                    Sections.RemoveAt(i + 1);
+                }
+                else
+                    i++;
+            }
+
+            SyncExtent();
+        }
+
+        // Loading: builds one block from StartFrame/EndFrame for projects saved before sections
+        public void EnsureSections()
+        {
+            if (Sections == null) Sections = new List<TrackerSection>();
+            Sections.RemoveAll(s => s == null || s.End < s.Start);
+
+            if (Sections.Count == 0 && EndFrame >= StartFrame)
+                Sections.Add(new TrackerSection { Start = StartFrame, End = EndFrame });
+
+            Normalize(false);
+        }
+
+        // A new block starting at 'frame' (which must be outside every block)
+        public TrackerSection AddSectionAt(long frame, long videoLast)
+        {
+            long end = videoLast;
+            foreach (TrackerSection s in Sections)
+                if (s.Start > frame && s.Start - 1 < end)
+                    end = s.Start - 1;
+
+            var sec = new TrackerSection { Start = frame, End = Math.Max(frame, end) };
+            Sections.Add(sec);
+            Normalize(false);
+            return sec;
+        }
+
+        // Tracking output: grow the block that contains 'from' so it includes 'frame'
+        public void ExtendSectionFrom(long from, long frame)
+        {
+            TrackerSection s = SectionAt(from);
+            if (s == null)
+            {
+                s = new TrackerSection { Start = from, End = from };
+                Sections.Add(s);
+            }
+
+            bool grew = false;
+            if (frame > s.End) { s.End = frame; grew = true; }
+            if (frame < s.Start) { s.Start = frame; grew = true; }
+
+            if (grew || Sections.Count > 0 && s.Start == s.End)
+                Normalize(true);
+        }
+
+        public void SyncExtent()
+        {
+            if (Sections.Count == 0) return;
+            StartFrame = Sections[0].Start;
+            EndFrame = Sections.Max(s => s.End);
+        }
+
         // True only if this exact frame holds real tracked or manual data
-        public bool IsSolidAt(long frame) =>
-            Frames.TryGetValue(frame, out TrackerFrame d) && !d.Lost;
+        // Tracked: a frame with real data. Fixed: any frame inside a block that has a region.
+        public bool IsSolidAt(long frame)
+        {
+            if (Kind == RegionKind.Fixed)
+                return GetRegionAt(frame).HasValue;
+
+            return Frames.TryGetValue(frame, out TrackerFrame d) && !d.Lost;
+        }
 
         // Used for manual edits now, and for tracker output later
         public void SetKeyframe(long frame, TrackerRegion region, KeyframeSource source)
@@ -163,5 +263,60 @@ namespace VideoCensor
                 };
             }
         }
+
+        public TrackerSection SectionAt(long frame)
+        {
+            foreach (TrackerSection s in Sections)
+                if (frame >= s.Start && frame <= s.End)
+                    return s;
+            return null;
+        }
+
+        public bool InAnySection(long frame) { return SectionAt(frame) != null; }
+
+        // Cuts the block containing 'frame' so a new block starts at 'frame'
+        public bool SplitSectionAt(long frame)
+        {
+            TrackerSection sec = SectionAt(frame);
+            if (sec == null || frame <= sec.Start)
+                return false;
+
+            TrackerFrame source = null;
+            for (long f = frame; f >= sec.Start; f--)
+            {
+                if (Frames.TryGetValue(f, out TrackerFrame d)) { source = d; break; }
+            }
+
+            if (source == null)
+                return false;
+
+            if (!Frames.ContainsKey(frame))
+            {
+                Frames[frame] = source.Lost
+                    ? new TrackerFrame { Region = source.Region, Source = KeyframeSource.Tracked, Lost = true }
+                    : new TrackerFrame { Region = source.Region, Source = KeyframeSource.Manual, Lost = false };
+            }
+
+            int i = Sections.IndexOf(sec);
+            var right = new TrackerSection { Start = frame, End = sec.End };
+            sec.End = frame - 1;
+            Sections.Insert(i + 1, right);
+
+            SyncExtent();
+            return true;
+        }
+
+        // Removes the block and the frame data stored inside it
+        public void DeleteSection(TrackerSection sec)
+        {
+            foreach (long k in Frames.Keys.Where(k => k >= sec.Start && k <= sec.End).ToList())
+                Frames.Remove(k);
+
+            Sections.Remove(sec);
+            SyncExtent();
+        }
+
+
+
     }
 }

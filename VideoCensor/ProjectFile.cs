@@ -52,7 +52,12 @@ namespace VideoCensor
 
         public static ProjectData Load(string path)
         {
-            var data = JsonSerializer.Deserialize<ProjectData>(File.ReadAllText(path), Options);
+            return Parse(File.ReadAllText(path));
+        }
+
+        public static ProjectData Parse(string json)
+        {
+            var data = JsonSerializer.Deserialize<ProjectData>(json, Options);
 
             if (data == null)
                 throw new InvalidDataException("The project file is empty.");
@@ -68,6 +73,13 @@ namespace VideoCensor
                 if (t.Frames == null) t.Frames = new Dictionary<long, TrackerFrame>();
                 if (t.Effects == null) t.Effects = new List<EffectLayer>();
                 if (t.Name == null) t.Name = "Tracker " + t.Id;
+                if (t.Tracking == null) t.Tracking = new TrackingSettings();
+                if (t.ColourTrack == null) t.ColourTrack = new ColourTrackingSettings();
+                t.ColourTrack.Sanitise();
+                t.EnsureSections();
+                t.Tracking.Sanitise();
+                foreach (EffectLayer fx in t.Effects)
+                    fx.Sanitise();
             }
 
             return data;
