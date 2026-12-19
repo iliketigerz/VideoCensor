@@ -12,6 +12,7 @@ using System.Text.RegularExpressions;
 namespace VideoCensor
 {
     public enum ExportQuality { High, Medium, Small }
+    public enum ExportFormat { Mp4, WebM, Gif }
 
     public class ExportOptions
     {
@@ -19,6 +20,7 @@ namespace VideoCensor
         public string OutputPath;
         public ExportQuality Quality = ExportQuality.Medium;
         public List<Tracker> Trackers;
+        public ExportFormat Format = ExportFormat.Mp4;
     }
 
     public class ExportResult
@@ -54,17 +56,27 @@ namespace VideoCensor
 
         // name_vcexport.mp4 first, then name_vcexport(1).mp4, (2), ...
         // The number is always highest-existing + 1, so it counts how many exports there have been.
-        public static string NextExportPath(string videoPath)
+        public static string Extension(ExportFormat f)
+        {
+            switch (f)
+            {
+                case ExportFormat.WebM: return ".webm";
+                case ExportFormat.Gif: return ".gif";
+                default: return ".mp4";
+            }
+        }
+
+        // name_vcexport.ext first, then (1), (2) ... counted across all formats
+        public static string NextExportPath(string videoPath, ExportFormat format)
         {
             string dir = Path.GetDirectoryName(Path.GetFullPath(videoPath));
             string name = Path.GetFileNameWithoutExtension(videoPath);
 
-            // Also accepts the earlier un-bracketed form (name_vcexport1.mp4), so those files count too
             var rx = new Regex(
-                "^" + Regex.Escape(name) + @"_vcexport(?:\(?(\d+)\)?)?\.mp4(?:\.part)?$",
+                "^" + Regex.Escape(name) + @"_vcexport(?:\(?(\d+)\)?)?\.(?:mp4|webm|gif)(?:\.part)?$",
                 RegexOptions.IgnoreCase);
 
-            int highest = -1;     // -1 = none exist, 0 = only the plain name exists
+            int highest = -1;
 
             foreach (string file in Directory.GetFiles(dir, name + "_vcexport*"))
             {
@@ -75,9 +87,21 @@ namespace VideoCensor
                 highest = Math.Max(highest, n);
             }
 
+            string ext = Extension(format);
+
             return highest < 0
-                ? Path.Combine(dir, name + "_vcexport.mp4")
-                : Path.Combine(dir, name + "_vcexport(" + (highest + 1) + ").mp4");
+                ? Path.Combine(dir, name + "_vcexport" + ext)
+                : Path.Combine(dir, name + "_vcexport(" + (highest + 1) + ")" + ext);
+        }
+
+        private static int VpxCrf(ExportQuality q)
+        {
+            switch (q)
+            {
+                case ExportQuality.High: return 20;
+                case ExportQuality.Small: return 38;
+                default: return 31;
+            }
         }
 
         private static int Crf(ExportQuality q)
@@ -129,23 +153,7 @@ namespace VideoCensor
                         CreateNoWindow = true
                     };
 
-                    string fpsText = fps.ToString("0.#########", CultureInfo.InvariantCulture);
-
-                    foreach (string a in new[]
-                    {
-                        "-hide_banner", "-loglevel", "error", "-y",
-                        "-f", "rawvideo", "-pix_fmt", "bgr24",
-                        "-s", w + "x" + h, "-r", fpsText, "-i", "-",
-                        "-i", o.VideoPath,
-                        "-map", "0:v:0", "-map", "1:a:0?",
-                        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-                        "-c:v", "libx264", "-preset", Preset(o.Quality),
-                        "-crf", Crf(o.Quality).ToString(CultureInfo.InvariantCulture),
-                        "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-b:a", "192k",
-                        "-shortest", "-movflags", "+faststart",
-                        "-f", "mp4", temp
-                    })
+                    foreach (string a in BuildArgs(o, w, h, fps, temp))
                         psi.ArgumentList.Add(a);
 
                     var errors = new StringBuilder();
@@ -260,5 +268,79 @@ namespace VideoCensor
             for (int y = 0; y < m.Height; y++)
                 Marshal.Copy(IntPtr.Add(m.Data, (int)(y * step)), buffer, y * row, row);
         }
+
+        private static List<string> BuildArgs(ExportOptions o, int w, int h, double fps, string temp)
+        {
+            var inv = CultureInfo.InvariantCulture;
+            string fpsText = fps.ToString("0.#########", inv);
+
+            var a = new List<string>
+    {
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "rawvideo", "-pix_fmt", "bgr24",
+        "-s", w + "x" + h, "-r", fpsText, "-i", "-"
+    };
+
+            if (o.Format == ExportFormat.Gif)
+            {
+                // Same size and frame rate as the source: no scale or fps filter, ever.
+                // Each frame gets its own palette, so nothing is held in memory.
+                string chain;
+
+                switch (o.Quality)
+                {
+                    case ExportQuality.High:
+                        chain = "split[a][b];[a]palettegen=stats_mode=single[p];" +
+                                "[b][p]paletteuse=new=1:dither=sierra2_4a";
+                        break;
+                    case ExportQuality.Small:
+                        chain = "split[a][b];[a]palettegen=max_colors=64:stats_mode=single[p];" +
+                                "[b][p]paletteuse=new=1:dither=bayer:bayer_scale=5";
+                        break;
+                    default:
+                        chain = "split[a][b];[a]palettegen=stats_mode=single[p];" +
+                                "[b][p]paletteuse=new=1:dither=bayer:bayer_scale=3";
+                        break;
+                }
+
+                a.AddRange(new[] { "-vf", chain, "-an", "-loop", "0", "-f", "gif", temp });
+                return a;
+            }
+
+            a.AddRange(new[]
+            {
+        "-i", o.VideoPath,
+        "-map", "0:v:0", "-map", "1:a:0?",
+        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+    });
+
+            if (o.Format == ExportFormat.WebM)
+            {
+                a.AddRange(new[]
+                {
+            "-c:v", "libvpx-vp9", "-crf", VpxCrf(o.Quality).ToString(inv), "-b:v", "0",
+            "-row-mt", "1", "-deadline", "good", "-cpu-used", "2",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "libopus", "-b:a", "160k",
+            "-shortest", "-f", "webm", temp
+        });
+            }
+            else
+            {
+                a.AddRange(new[]
+                {
+            "-c:v", "libx264", "-preset", Preset(o.Quality),
+            "-crf", Crf(o.Quality).ToString(inv),
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k",
+            "-shortest", "-movflags", "+faststart",
+            "-f", "mp4", temp
+        });
+            }
+
+            return a;
+        }
+
+
     }
 }

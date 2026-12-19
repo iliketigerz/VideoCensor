@@ -119,6 +119,7 @@ namespace VideoCensor
         // Null if inactive, before any data in this block, or in a lost gap
         public TrackerRegion? GetRegionAt(long frame)
         {
+            if (Kind == RegionKind.Fixed) return FixedRegionAt(frame);
             TrackerSection sec = Enabled ? SectionAt(frame) : null;
             if (sec == null || Frames.Count == 0)
                 return null;
@@ -135,6 +136,7 @@ namespace VideoCensor
         // For drawing and editing: a lost frame still returns where tracking stopped
         public TrackerRegion? GetDisplayRegionAt(long frame)
         {
+            if (Kind == RegionKind.Fixed) return FixedRegionAt(frame);
             TrackerSection sec = Enabled ? SectionAt(frame) : null;
             if (sec == null || Frames.Count == 0)
                 return null;
@@ -292,9 +294,19 @@ namespace VideoCensor
 
             if (!Frames.ContainsKey(frame))
             {
-                Frames[frame] = source.Lost
-                    ? new TrackerFrame { Region = source.Region, Source = KeyframeSource.Tracked, Lost = true }
-                    : new TrackerFrame { Region = source.Region, Source = KeyframeSource.Manual, Lost = false };
+                TrackerRegion? fixedHere = Kind == RegionKind.Fixed ? GetRegionAt(frame) : null;
+
+                if (fixedHere.HasValue)
+                    Frames[frame] = new TrackerFrame
+                    {
+                        Region = fixedHere.Value,
+                        Source = KeyframeSource.Manual,
+                        Lost = false
+                    };
+                else
+                    Frames[frame] = source.Lost
+                        ? new TrackerFrame { Region = source.Region, Source = KeyframeSource.Tracked, Lost = true }
+                        : new TrackerFrame { Region = source.Region, Source = KeyframeSource.Manual, Lost = false };
             }
 
             int i = Sections.IndexOf(sec);
@@ -314,6 +326,42 @@ namespace VideoCensor
 
             Sections.Remove(sec);
             SyncExtent();
+        }
+
+        // Fixed regions only obey manual keyframes (tracked data and lost markers are ignored)
+        private TrackerRegion? FixedRegionAt(long frame)
+        {
+            TrackerSection sec = Enabled ? SectionAt(frame) : null;
+            if (sec == null)
+                return null;
+
+            for (long f = frame; f >= sec.Start; f--)
+            {
+                if (Frames.TryGetValue(f, out TrackerFrame d) &&
+                    !d.Lost && d.Source == KeyframeSource.Manual)
+                    return d.Region;
+            }
+
+            // Nothing manual earlier in the block: use the earliest real data in it
+            TrackerFrame best = null;
+            long bestKey = long.MaxValue;
+            bool bestManual = false;
+
+            foreach (var kv in Frames)
+            {
+                if (kv.Key < sec.Start || kv.Key > sec.End || kv.Value.Lost) continue;
+
+                bool manual = kv.Value.Source == KeyframeSource.Manual;
+                if (best == null || (manual && !bestManual) ||
+                    (manual == bestManual && kv.Key < bestKey))
+                {
+                    best = kv.Value;
+                    bestKey = kv.Key;
+                    bestManual = manual;
+                }
+            }
+
+            return best != null ? (TrackerRegion?)best.Region : null;
         }
 
 

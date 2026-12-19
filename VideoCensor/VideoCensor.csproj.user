@@ -13,6 +13,9 @@
     <Compile Update="ColourTrackingDialog.cs">
       <SubType>Form</SubType>
     </Compile>
+    <Compile Update="EffectOptionsPanel.cs">
+      <SubType>Component</SubType>
+    </Compile>
     <Compile Update="ExportDialog.cs">
       <SubType>Form</SubType>
     </Compile>
@@ -24,6 +27,9 @@
     </Compile>
     <Compile Update="PerformanceHelpers.cs">
       <SubType>Component</SubType>
+    </Compile>
+    <Compile Update="ProjectBrowserDialog.cs">
+      <SubType>Form</SubType>
     </Compile>
     <Compile Update="TimelineControl.cs">
       <SubType>Component</SubType>

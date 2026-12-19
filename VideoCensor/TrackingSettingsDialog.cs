@@ -7,7 +7,12 @@ namespace VideoCensor
 {
     public class TrackingSettingsDialog : Form
     {
-        private const int RowWidth = 385;
+        private const int RowWidth = 400;
+        private const int ColumnStep = 420;
+        private int colX;
+        private CheckBox resumeCheck, holdCheck;
+        private CheckBox keepCheck;
+        private readonly List<TrackBar> resumeSliders = new List<TrackBar>();
 
         private readonly TrackingSettings work;
         private readonly List<Action> refreshers = new List<Action>();
@@ -24,7 +29,7 @@ namespace VideoCensor
             work = current.Clone();
 
             Text = "Tracking settings - " + trackerName;
-            ClientSize = new Size(440, 640);
+            ClientSize = new Size(1290, 800);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
@@ -73,14 +78,14 @@ namespace VideoCensor
             {
                 Text = "OK",
                 DialogResult = DialogResult.OK,
-                Location = new Point(255, 9),
+                Location = new Point(1100, 9),
                 Size = new Size(80, 28)
             };
             var cancel = new Button
             {
                 Text = "Cancel",
                 DialogResult = DialogResult.Cancel,
-                Location = new Point(345, 9),
+                Location = new Point(1190, 9),
                 Size = new Size(80, 28)
             };
             bottom.Controls.Add(ok);
@@ -92,51 +97,143 @@ namespace VideoCensor
             AddHeading("Finding the target");
 
             AddRow("Minimum points",
-                "Fewest points that must be followed to trust a frame. Lower copes with plain areas but may follow noise.",
+                "How many tracking points must survive each frame. Too low and the box may follow noise. Too high and plain, smooth objects get lost.",
                 2, 30, () => work.MinPoints, v => work.MinPoints = v, v => v.ToString());
 
             AddRow("Minimum agreement",
-                "Share of the points that must move together. Lower is more forgiving.",
+                "How many of those points must move the same way. Raise it to reject frames where something else is moving. Lower it for objects that stretch or deform.",
                 5, 90, () => (int)Math.Round(work.MinInlierRatio * 100),
                 v => work.MinInlierRatio = v / 100.0, v => v + "%");
 
             AddRow("Feature points",
-                "How many points are sampled inside the box. More is steadier but slower.",
+                "How many points are picked inside the box to follow. More points are steadier but slower.",
                 20, 400, () => work.MaxCorners, v => work.MaxCorners = v, v => v.ToString());
 
             AddRow("Sampled area",
-                "Share of the box (from the centre) used for points. Lower stops edges and background dragging the box.",
+                "How much of the box, measured from its centre, is used to pick points. Lower values ignore the edges, so background near the border can't drag the box.",
                 30, 100, () => work.FeatureAreaPercent, v => work.FeatureAreaPercent = v,
                 v => v + "%");
+
+            AddHeading("Fast movement");
+
+            AddRow("Search distance",
+                "How far around each point the tracker looks on every frame, in pixels. Raise it for fast or jumpy movement. Larger values are slower.",
+                11, 151, () => work.SearchWindow, v => work.SearchWindow = v, v => v + " px");
+
+            AddRow("Search depth",
+                "Extra zoomed-out passes used to catch big jumps. Each level roughly doubles how far something can move in one frame.",
+                1, 8, () => work.PyramidLevels, v => work.PyramidLevels = v,
+                v => v + (v == 1 ? " level" : " levels"));
+
+            NewColumn();
 
             AddHeading("Checking each step");
 
             AddRow("Trace-back error",
-                "How closely a point must return to its start when followed backwards. Lower is stricter.",
-                5, 100, () => (int)Math.Round(work.MaxForwardBackwardError * 10),
+                "Each point is followed forward and then back again. If it doesn't return near its start, it is thrown out. Higher values let shaky points through.",
+                5, 200, () => (int)Math.Round(work.MaxForwardBackwardError * 10),
                 v => work.MaxForwardBackwardError = v / 10.0,
                 v => (v / 10.0).ToString("0.0") + " px");
 
             AddRow("Motion spread",
-                "How far a point may differ from the median motion (translation-only mode).",
-                10, 100, () => (int)Math.Round(work.MaxFlowSpread * 10),
+                "How far one point's movement may differ from the typical movement before it is thrown out. Raise it for hand-animated or stylised footage where parts move differently.",
+                10, 500, () => (int)Math.Round(work.MaxFlowSpread * 10),
                 v => work.MaxFlowSpread = v / 10.0,
                 v => (v / 10.0).ToString("0.0") + " px");
 
             AddHeading("Losing and recovering");
 
             AddRow("Patience",
-                "Failed frames allowed before the target counts as lost. Skipped frames hold the last good position.",
+                "How many bad frames in a row are allowed before the target counts as lost. Skipped frames hold the last good position.",
                 0, 30, () => work.MaxMissedFrames, v => work.MaxMissedFrames = v,
                 v => v + (v == 1 ? " frame" : " frames"));
+
+            AddHeading("Rotation and size limits");
+
+            AddRow("Size change per frame",
+                "Largest size change accepted in one frame. Only used when Follow size changes is ticked.",
+                1, 20, () => (int)Math.Round(work.MaxScaleStepPercent),
+                v => work.MaxScaleStepPercent = v, v => v + "%");
+
+            AddRow("Rotation per frame",
+                "Largest turn accepted in one frame. Only used when Follow rotation is ticked.",
+                1, 45, () => (int)Math.Round(work.MaxRotationStepDegrees),
+                v => work.MaxRotationStepDegrees = v, v => v + "\u00B0");
+
+            NewColumn();
+
+            AddHeading("Resume after loss");
+
+            resumeCheck = new CheckBox
+            {
+                Text = "Keep searching when the target is lost",
+                AutoSize = true,
+                Location = new Point(colX + 10, y),
+                Checked = work.ResumeSearch
+            };
+            resumeCheck.CheckedChanged += (s, e) =>
+            {
+                work.ResumeSearch = resumeCheck.Checked;
+                UpdateResumeEnabled();
+            };
+            body.Controls.Add(resumeCheck);
+            y += 24;
+
+            body.Controls.Add(new Label
+            {
+                Text = "For objects that are hidden and then reappear. Once the patience above runs out, " +
+                       "every frame is checked for the object's last known appearance, and tracking " +
+                       "carries on when it comes back.",
+                ForeColor = SystemColors.GrayText,
+                Location = new Point(colX + 10, y),
+                Size = new Size(RowWidth, 52)
+            });
+            y += 56;
+
+            holdCheck = new CheckBox
+            {
+                Text = "Keep censoring at the last position while it is hidden",
+                AutoSize = false,
+                Location = new Point(colX + 10, y),
+                Size = new Size(RowWidth, 36),
+                Checked = work.ResumeHoldGap
+            };
+            holdCheck.CheckedChanged += (s, e) => work.ResumeHoldGap = holdCheck.Checked;
+            body.Controls.Add(holdCheck);
+            y += 42;
+
+            keepCheck = new CheckBox
+            {
+                Text = "Don't overwrite existing tracking: while searching, skip over frames that " +
+           "already have tracking and carry on from the end of them",
+                AutoSize = false,
+                Location = new Point(colX + 10, y),
+                Size = new Size(RowWidth, 52),
+                Checked = work.ResumeKeepExisting
+            };
+            keepCheck.CheckedChanged += (s, e) => work.ResumeKeepExisting = keepCheck.Checked;
+            body.Controls.Add(keepCheck);
+            y += 58;
+
+            resumeSliders.Add(AddRow("Give up after",
+                "How many frames to keep searching before the target is finally counted as lost.",
+                10, 600, () => work.ResumeMaxFrames, v => work.ResumeMaxFrames = v,
+                v => v + " frames"));
+
+            resumeSliders.Add(AddRow("Match needed",
+                "How closely something must look like the object's last appearance to count as it coming back. Higher avoids false matches but may miss it.",
+                40, 95, () => work.ResumeMatchPercent, v => work.ResumeMatchPercent = v,
+                v => v + "%"));
+
+            UpdateResumeEnabled();
 
             AddHeading("Seed anchor");
 
             anchorCheck = new CheckBox
             {
-                Text = "Use seed anchor (translation-only mode)",
+                Text = "Use seed anchor (when not following rotation or size)",
                 AutoSize = true,
-                Location = new Point(10, y),
+                Location = new Point(colX + 10, y),
                 Checked = work.UseAnchor
             };
             anchorCheck.CheckedChanged += (s, e) =>
@@ -150,36 +247,24 @@ namespace VideoCensor
 
             body.Controls.Add(new Label
             {
-                Text = "Compares each frame with the original seed to cancel slow drift.",
+                Text = "Compares each frame with the original starting picture to cancel slow sliding. Not used with colour tracking.",
                 ForeColor = SystemColors.GrayText,
-                Location = new Point(10, y),
-                Size = new Size(RowWidth, 18)
+                Location = new Point(colX + 10, y),
+                Size = new Size(RowWidth, 34)
             });
-            y += 26;
+            y += 40;
 
             anchorSliders.Add(AddRow("Anchor strength",
-                "How firmly the box is pulled back towards the seed match each frame.",
+                "How firmly the box is pulled back towards the original match each frame.",
                 5, 100, () => work.AnchorStrengthPercent, v => work.AnchorStrengthPercent = v,
                 v => v + "%"));
 
             anchorSliders.Add(AddRow("Anchor match needed",
-                "How closely the area must still resemble the seed before the anchor is used. Higher is safer.",
+                "How closely the area must still look like the original before the anchor is used. Higher is safer.",
                 30, 95, () => work.AnchorMatchPercent, v => work.AnchorMatchPercent = v,
                 v => v + "%"));
 
             foreach (TrackBar t in anchorSliders) t.Enabled = work.UseAnchor;
-
-            AddHeading("Rotation and scale limits");
-
-            AddRow("Scale change per frame",
-                "Largest size change accepted in one frame. Only used when Track scale is ticked.",
-                1, 20, () => (int)Math.Round(work.MaxScaleStepPercent),
-                v => work.MaxScaleStepPercent = v, v => v + "%");
-
-            AddRow("Rotation per frame",
-                "Largest turn accepted in one frame. Only used when Track rotation is ticked.",
-                1, 45, () => (int)Math.Round(work.MaxRotationStepDegrees),
-                v => work.MaxRotationStepDegrees = v, v => v + "\u00B0");
         }
 
         private void CopyValues(TrackingSettings p)
@@ -196,6 +281,21 @@ namespace VideoCensor
             work.AnchorMatchPercent = p.AnchorMatchPercent;
             work.MaxScaleStepPercent = p.MaxScaleStepPercent;
             work.MaxRotationStepDegrees = p.MaxRotationStepDegrees;
+            work.SearchWindow = p.SearchWindow;
+            work.PyramidLevels = p.PyramidLevels;
+        }
+
+        private void NewColumn()
+        {
+            colX += ColumnStep;
+            y = 6;
+        }
+
+        private void UpdateResumeEnabled()
+        {
+            foreach (TrackBar t in resumeSliders) t.Enabled = work.ResumeSearch;
+            holdCheck.Enabled = work.ResumeSearch;
+            keepCheck.Enabled = work.ResumeSearch;
         }
 
         private void AddHeading(string text)
@@ -206,7 +306,7 @@ namespace VideoCensor
                 Text = text,
                 Font = new Font(Font, FontStyle.Bold),
                 AutoSize = true,
-                Location = new Point(10, y)
+                Location = new Point(colX + 10, y)
             });
             y += 24;
         }
@@ -217,13 +317,14 @@ namespace VideoCensor
             var label = new Label
             {
                 AutoSize = false,
-                Location = new Point(10, y),
+                Location = new Point(colX + 10, y),
                 Size = new Size(RowWidth, 18)
             };
 
             var slider = new TrackBar
             {
-                Location = new Point(5, y + 18),
+                AutoSize = false,
+                Location = new Point(colX + 5, y + 18),
                 Width = RowWidth,
                 Height = 30,
                 TickStyle = TickStyle.None,
@@ -235,8 +336,8 @@ namespace VideoCensor
             {
                 Text = help,
                 ForeColor = SystemColors.GrayText,
-                Location = new Point(10, y + 48),
-                Size = new Size(RowWidth, 30)
+                Location = new Point(colX + 10, y + 50),
+                Size = new Size(RowWidth, 48)
             };
 
             Action refresh = () =>
@@ -245,7 +346,6 @@ namespace VideoCensor
                 label.Text = title + ": " + fmt(slider.Value);
             };
 
-            // Only user movement writes back, so opening and pressing OK never alters a value
             slider.Scroll += (s, e) =>
             {
                 set(slider.Value);
@@ -258,9 +358,11 @@ namespace VideoCensor
             body.Controls.Add(label);
             body.Controls.Add(slider);
             body.Controls.Add(hint);
-            y += 84;
+            y += 104;
 
             return slider;
         }
+
+
     }
 }

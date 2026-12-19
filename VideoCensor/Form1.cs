@@ -15,6 +15,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using static VideoCensor.TrackerRegion;
 
+
 //using OpenCvSharp;
 
 namespace VideoCensor
@@ -120,6 +121,23 @@ namespace VideoCensor
 
         private Button mergeButton;
         private Label mergeLabel;
+
+        private Label effectOwnerLabel;
+
+        private string lastProjectFolder;
+
+        private CheckBox areaCheck;
+        private TableLayoutPanel areaPanel;
+        private NumericUpDown areaX, areaY, areaW, areaH, areaAngle;
+        private Button areaDrawButton, areaResetButton;
+        private bool drawAreaMode, areaDragging, updatingArea;
+        private bool areaEditMode, areaMoving;
+        private int activeAreaHandle = -1;
+        private TrackerRegion areaOriginal, areaRegionRef;
+        private Button areaEditButton;
+
+        private EffectOptionsPanel effectOptions;
+
 
 
         public Form1()
@@ -358,6 +376,7 @@ namespace VideoCensor
                 timeline.Invalidate();
                 if (isUpdatingUi || selectedTracker == null) return;
                 selectedTracker.Enabled = enabledCheck.Checked;
+                RefreshEffectPreview();
                 trackerList.Invalidate();
                 videoPreview.Invalidate();
                 CommitUndo("Enable/disable region");
@@ -445,6 +464,8 @@ namespace VideoCensor
             };
             effectCombo.Items.AddRange(new object[]
                 { "None", "Pixelate", "Gaussian blur", "Box blur", "Solid colour" });
+            effectCombo.Items.AddRange(new object[]
+    { "Text", "Colour shift (hue, saturation)", "Glitch", "Static noise" });
             effectCombo.SelectedIndex = 0;
 
             amountLabel = new Label
@@ -497,17 +518,18 @@ namespace VideoCensor
             {
                 if (isUpdatingUi || selectedTracker == null) return;
 
+                Tracker owner = EffectOwner;
                 int idx = effectCombo.SelectedIndex;
 
                 if (idx <= 0)
-                    selectedTracker.Effects.Clear();
+                    owner.Effects.Clear();
                 else
                 {
                     var type = (EffectType)(idx - 1);
-                    if (selectedTracker.Effects.Count == 0)
-                        selectedTracker.Effects.Add(new EffectLayer());
+                    if (owner.Effects.Count == 0)
+                        owner.Effects.Add(new EffectLayer());
 
-                    EffectLayer fx = selectedTracker.Effects[0];
+                    EffectLayer fx = owner.Effects[0];
                     fx.Type = type;
                     fx.Amount = EffectLayer.DefaultAmount(type);
                 }
@@ -515,6 +537,7 @@ namespace VideoCensor
                 isUpdatingUi = true;
                 UpdateEffectPanel();
                 isUpdatingUi = false;
+                UpdateEffectOwnerLabel();
                 RefreshEffectPreview();
                 CommitUndo("Change effect");
             };
@@ -575,7 +598,7 @@ namespace VideoCensor
 
             maskPanel.Edited += (label, continuous) =>
             {
-                if (CurrentEffect == null || !CurrentEffect.UseColourMask)
+                if (MaskEffect == null || !MaskEffect.UseColourMask)
                     SetPickMode(false);
 
                 RefreshEffectPreview();
@@ -814,7 +837,19 @@ namespace VideoCensor
                 int idx = trackPresetCombo.SelectedIndex;
 
                 if (idx >= 0 && idx <= 2)
-                    selectedTracker.Tracking = TrackingSettings.FromPreset((TrackingPreset)idx);
+                {
+                    // Loading a preset must not switch the resume settings off
+                    TrackingSettings previous = selectedTracker.Tracking;
+                    TrackingSettings fresh = TrackingSettings.FromPreset((TrackingPreset)idx);
+
+                    fresh.ResumeSearch = previous.ResumeSearch;
+                    fresh.ResumeMaxFrames = previous.ResumeMaxFrames;
+                    fresh.ResumeMatchPercent = previous.ResumeMatchPercent;
+                    fresh.ResumeHoldGap = previous.ResumeHoldGap;
+                    fresh.ResumeKeepExisting = previous.ResumeKeepExisting;
+
+                    selectedTracker.Tracking = fresh;
+                }
                 else if (selectedTracker.Tracking.Preset != TrackingPreset.Custom)
                 {
                     OpenTrackingAdvanced();      // picking "Custom" means "let me edit the values"
@@ -931,12 +966,199 @@ namespace VideoCensor
             colourButton.Text = "Choose colour...";
 
             effectSection.AddCaption("Effect type");
+            effectOwnerLabel = new Label
+            {
+                AutoSize = true,
+                MaximumSize = new System.Drawing.Size(280, 0),
+                ForeColor = Color.Orange,
+                Visible = false
+            };
+            effectSection.AddItem(effectOwnerLabel, false);
             effectSection.AddItem(effectCombo);
             effectSection.AddItem(amountLabel, false);
             effectSection.AddItem(amountSlider);
             effectSection.AddItem(colourButton, false);
             effectSection.AddItem(opacityLabel, false);
             effectSection.AddItem(opacitySlider);
+
+            effectOptions = new EffectOptionsPanel { Visible = false };
+            effectOptions.Edited += (label, continuous) =>
+            {
+                RefreshEffectPreview();
+
+                if (continuous) ScheduleCommit(label);
+                else CommitUndo(label);
+            };
+            effectSection.AddItem(effectOptions);
+
+            areaCheck = new CheckBox
+            {
+                Text = "Use a different area than the region",
+                AutoSize = true,
+                ForeColor = Color.White,
+                Visible = false
+            };
+
+            areaCheck.CheckedChanged += (s, e) =>
+            {
+                EffectLayer fx = CurrentEffect;
+                if (updatingArea || fx == null) return;
+
+                if (areaCheck.Checked)
+                {
+                    TrackerRegion? reg = selectedTracker != null ? ReferenceRegionFor(selectedTracker) : null;
+
+                    if (!reg.HasValue)
+                    {
+                        updatingArea = true;
+                        areaCheck.Checked = false;
+                        updatingArea = false;
+                        trackStatusLabel.Text = "This region has no position yet to base the area on";
+                        return;
+                    }
+
+                    if (fx.AreaWidth <= 0 || fx.AreaHeight <= 0 || fx.AreaRefWidth <= 0)
+                        ResetAreaToRegion(fx, reg.Value);
+
+                    fx.UseArea = true;
+                    SetAreaEdit(true);
+                }
+                else
+                {
+                    fx.UseArea = false;
+                    SetAreaMode(false); 
+                    SetAreaEdit(false);
+                }
+
+                UpdateAreaPanel();
+                RefreshEffectPreview();
+                videoPreview.Invalidate();
+                CommitUndo("Change effect area");
+            };
+
+            areaPanel = new TableLayoutPanel
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 2,
+                Margin = new Padding(0),
+                Visible = false
+            };
+            areaPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            areaPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            Func<string, decimal, decimal, Action<EffectLayer, double>, NumericUpDown> addField =
+                (caption, min, max, apply) =>
+                {
+                    var label = new Label
+                    {
+                        Text = caption,
+                        AutoSize = true,
+                        ForeColor = Color.White,
+                        Anchor = AnchorStyles.Left,
+                        Margin = new Padding(3, 6, 8, 3)
+                    };
+
+                    var box = new NumericUpDown
+                    {
+                        Minimum = min,
+                        Maximum = max,
+                        DecimalPlaces = 0,
+                        Width = 80,
+                        Anchor = AnchorStyles.Left,
+                        Margin = new Padding(3)
+                    };
+
+                    box.ValueChanged += (s, e) =>
+                    {
+                        if (updatingArea) return;
+
+                        EffectLayer fx = CurrentEffect;
+                        TrackerRegion? reg = selectedTracker != null
+                ? selectedTracker.GetDisplayRegionAt(currentFrameIndex) : null;
+
+                        if (fx == null || !fx.UseArea || !reg.HasValue) return;
+
+                        fx.RebaseTo(reg.Value.Width, reg.Value.Height);   // so the other values stay exact
+                        apply(fx, (double)box.Value);
+
+                        RefreshEffectPreview();
+                        videoPreview.Invalidate();
+                        ScheduleCommit("Change effect area");
+                    };
+
+                    areaPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                    areaPanel.RowCount = areaPanel.RowStyles.Count;
+                    areaPanel.Controls.Add(label, 0, areaPanel.RowCount - 1);
+                    areaPanel.Controls.Add(box, 1, areaPanel.RowCount - 1);
+                    return box;
+                };
+
+            areaX = addField("Position across (px)", -5000, 5000, (f, v) => f.AreaOffsetX = v);
+            areaY = addField("Position down (px)", -5000, 5000, (f, v) => f.AreaOffsetY = v);
+            areaW = addField("Width (px)", 1, 5000, (f, v) => f.AreaWidth = v);
+            areaH = addField("Height (px)", 1, 5000, (f, v) => f.AreaHeight = v);
+            areaAngle = addField("Angle (\u00B0)", -180, 180, (f, v) => f.AreaAngle = v);
+
+            areaDrawButton = new Button { Text = "Draw area on video", AutoSize = true };
+            areaResetButton = new Button { Text = "Whole region", AutoSize = true };
+
+            areaEditButton = new Button { Text = "Edit area on video", AutoSize = true };
+            areaEditButton.Click += (s, e) =>
+            {
+                if (areaEditMode) { SetAreaEdit(false); return; }
+
+                if (pickingColour) SetPickMode(false);
+                SetAreaEdit(true);
+            };
+
+            areaDrawButton.Click += (s, e) =>
+            {
+                if (drawAreaMode) { SetAreaMode(false); return; }
+
+                if (selectedTracker == null || !selectedTracker.GetDisplayRegionAt(currentFrameIndex).HasValue)
+                {
+                    trackStatusLabel.Text = "Go to a frame where the region is visible first";
+                    return;
+                }
+
+                if (pickingColour) SetPickMode(false);
+                SetAreaMode(true);
+            };
+
+            areaResetButton.Click += (s, e) =>
+            {
+                EffectLayer fx = CurrentEffect;
+                TrackerRegion? reg = selectedTracker != null
+                    ? selectedTracker.GetDisplayRegionAt(currentFrameIndex) : null;
+
+                if (fx == null || !reg.HasValue) return;
+
+                ResetAreaToRegion(fx, reg.Value);
+                UpdateAreaPanel();
+                RefreshEffectPreview();
+                videoPreview.Invalidate();
+                CommitUndo("Reset effect area");
+            };
+
+            var areaButtons = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                WrapContents = true,
+                Margin = new Padding(0, 4, 0, 0),
+                MaximumSize = new System.Drawing.Size(290, 0)
+            };
+            areaButtons.Controls.Add(areaEditButton);
+            areaButtons.Controls.Add(areaDrawButton);
+            areaButtons.Controls.Add(areaResetButton);
+
+            areaPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            areaPanel.RowCount = areaPanel.RowStyles.Count;
+            areaPanel.Controls.Add(areaButtons, 0, areaPanel.RowCount - 1);
+            areaPanel.SetColumnSpan(areaButtons, 2);
+
+            effectSection.AddItem(areaCheck, false);
+            effectSection.AddItem(areaPanel);
 
             maskHint = new Label
             {
@@ -1127,7 +1349,7 @@ namespace VideoCensor
 
             using (OpenFileDialog dialog = new OpenFileDialog())
             {
-                dialog.Filter = "Video Files|*.mp4;*.mkv;*.avi;*.mov|All Files|*.*";
+                dialog.Filter = "Video Files|*.mp4;*.mkv;*.avi;*.mov;*.webm;*.gif|All Files|*.*";
 
                 if (dialog.ShowDialog() != DialogResult.OK)
                     return;
@@ -1285,6 +1507,9 @@ namespace VideoCensor
                 return false;
             }
 
+            ProjectThumbs.Save(path, currentFrame);
+            lastProjectFolder = Path.GetDirectoryName(path);
+
             projectPath = path;
             lastSavedSnapshot = Snapshot();
             UpdateTitle();
@@ -1296,14 +1521,9 @@ namespace VideoCensor
             if (isTracking || !ConfirmDiscard())
                 return;
 
-            string path;
-            using (var dlg = new OpenFileDialog())
-            {
-                dlg.Filter = "VideoCensor project|*" + ProjectFile.Extension + "|All Files|*.*";
-                if (dlg.ShowDialog() != DialogResult.OK)
-                    return;
-                path = dlg.FileName;
-            }
+            string path = PickProjectFile();
+            if (path == null)
+                return;
 
             ProjectData data;
             try
@@ -1325,7 +1545,7 @@ namespace VideoCensor
 
                 using (var dlg = new OpenFileDialog())
                 {
-                    dlg.Filter = "Video Files|*.mp4;*.mkv;*.avi;*.mov|All Files|*.*";
+                    dlg.Filter = "Video Files|*.mp4;*.mkv;*.avi;*.mov;*.webm;*.gif|All Files|*.*";
                     if (dlg.ShowDialog() != DialogResult.OK)
                         return;
                     videoPath = dlg.FileName;
@@ -1502,6 +1722,61 @@ namespace VideoCensor
                 return;
             }
 
+            if (drawAreaMode)
+            {
+                if (e.Button == MouseButtons.Left && GetVideoDisplayRect().Contains(e.Location))
+                {
+                    areaDragging = true;
+                    drawStart = e.Location;
+                    drawRectangle = Rectangle.Empty;
+                }
+                else
+                    SetAreaMode(false);
+
+                return;
+            }
+
+            if (areaEditMode)
+            {
+                EffectLayer afx = CurrentEffect;
+                TrackerRegion? areg = selectedTracker != null
+                    ? selectedTracker.GetDisplayRegionAt(currentFrameIndex) : null;
+
+                if (afx == null || !afx.UseArea)
+                {
+                    SetAreaEdit(false);
+                    return;
+                }
+
+                if (e.Button != MouseButtons.Left || !areg.HasValue)
+                    return;                       // nothing visible to edit on this frame
+
+                TrackerRegion world = EffectRenderer.AreaFor(areg.Value, afx);
+                PointF[] ahp = GetHandlePoints(world);
+
+                for (int i = ahp.Length - 1; i >= 0; i--)
+                {
+                    if (HandleRect(ahp[i]).Contains(e.Location))
+                    {
+                        activeAreaHandle = i;
+                        areaOriginal = world;
+                        areaRegionRef = areg.Value;
+                        moveStart = ControlToVideo(e.Location);
+                        return;
+                    }
+                }
+
+                if (world.Contains(ControlToVideo(e.Location)))
+                {
+                    areaMoving = true;
+                    areaOriginal = world;
+                    areaRegionRef = areg.Value;
+                    moveStart = ControlToVideo(e.Location);
+                }
+
+                return;      // clicks elsewhere do nothing, so no region is created by accident
+            }
+
             if (e.Button != MouseButtons.Left || currentFrame == null ||
                 currentFrame.Empty())
                 return;
@@ -1581,6 +1856,46 @@ namespace VideoCensor
             if (currentFrame == null || currentFrame.Empty())
                 return;
 
+            if (areaEditMode && (activeAreaHandle >= 0 || areaMoving))
+            {
+                EffectLayer afx = CurrentEffect;
+                if (afx == null) return;
+
+                PointF p = ClampToVideo(ControlToVideo(e.Location));
+                TrackerRegion edited;
+
+                if (areaMoving)
+                {
+                    edited = areaOriginal;
+                    edited.CenterX = Math.Clamp(areaOriginal.CenterX + (p.X - moveStart.X),
+                        0, currentFrame.Width);
+                    edited.CenterY = Math.Clamp(areaOriginal.CenterY + (p.Y - moveStart.Y),
+                        0, currentFrame.Height);
+                }
+                else if (activeAreaHandle == 4)
+                {
+                    float angle = (float)(Math.Atan2(
+                        p.Y - areaOriginal.CenterY,
+                        p.X - areaOriginal.CenterX) * 180.0 / Math.PI) + 90f;
+
+                    if ((ModifierKeys & Keys.Shift) != 0)
+                        angle = (float)(Math.Round(angle / 15.0) * 15.0);
+
+                    edited = areaOriginal;
+                    edited.Rotation = angle;
+                }
+                else
+                {
+                    edited = ResizeRegion(areaOriginal, p, activeAreaHandle);
+                }
+
+                ApplyAreaWorld(afx, areaRegionRef, edited);
+                UpdateAreaPanel();
+                RefreshEffectPreview();
+                videoPreview.Invalidate();
+                return;
+            }
+
             if (activeResizeHandle >= 0 && selectedTracker != null)
             {
                 PointF p = ClampToVideo(ControlToVideo(e.Location));
@@ -1631,8 +1946,7 @@ namespace VideoCensor
                 return;
             }
 
-            if (!isDrawingTracker)
-                return;
+            if (!isDrawingTracker && !areaDragging) return;
 
             int x = Math.Min(drawStart.X, e.X);
             int y = Math.Min(drawStart.Y, e.Y);
@@ -1648,6 +1962,18 @@ namespace VideoCensor
 
         private void VideoPreview_MouseUp(object sender, MouseEventArgs e)
         {
+            if (areaDragging)
+            {
+                FinishAreaDraw();
+                return;
+            }
+            if (activeAreaHandle >= 0 || areaMoving)
+            {
+                activeAreaHandle = -1;
+                areaMoving = false;
+                CommitUndo("Edit effect area");
+                return;
+            }
             string label = null;
 
             if (activeResizeHandle == 4) label = "Rotate region";
@@ -1772,11 +2098,48 @@ namespace VideoCensor
                 using (Pen pen = new Pen(
                     tracker.Color,
                     tracker == selectedTracker ? 3 : 2))
+
                 {
                     if (!tracker.IsSolidAt(viewFrame))
                         pen.DashStyle = System.Drawing.Drawing2D.DashStyle.Dash;
 
                     e.Graphics.DrawPolygon(pen, corners);
+                }
+
+                if (tracker == selectedTracker && !isTracking)
+                {
+                    EffectLayer areaFx = CurrentEffect;
+
+                    if (areaFx != null && areaFx.UseArea)
+                    {
+                        TrackerRegion areaRegion = EffectRenderer.AreaFor(region.Value, areaFx);
+
+                        using (var areaPen = new Pen(Color.Orange, 2))
+                        {
+                            areaPen.DashStyle = System.Drawing.Drawing2D.DashStyle.DashDot;
+                            e.Graphics.DrawPolygon(areaPen,
+                                Array.ConvertAll(areaRegion.GetCorners(), VideoToControl));
+                        }
+                        if (areaEditMode)
+                        {
+                            PointF[] ah = GetHandlePoints(areaRegion);
+
+                            PointF topMid = new PointF((ah[0].X + ah[1].X) / 2f, (ah[0].Y + ah[1].Y) / 2f);
+                            using (var line = new Pen(Color.Orange, 1))
+                                e.Graphics.DrawLine(line, topMid, ah[4]);
+
+                            for (int i = 0; i < 4; i++)
+                            {
+                                Rectangle h = HandleRect(ah[i]);
+                                e.Graphics.FillRectangle(Brushes.Orange, h);
+                                e.Graphics.DrawRectangle(Pens.Black, h);
+                            }
+
+                            Rectangle rh = HandleRect(ah[4]);
+                            e.Graphics.FillEllipse(Brushes.Orange, rh);
+                            e.Graphics.DrawEllipse(Pens.Black, rh);
+                        }
+                    }
                 }
 
                 using (var font = new Font("Segoe UI", 8.5f,
@@ -1787,7 +2150,7 @@ namespace VideoCensor
                     e.Graphics.DrawString(tracker.Name, font, brush, corners[0].X, corners[0].Y - 16);
                 }
 
-                if (tracker == selectedTracker && !isTracking)
+                if (tracker == selectedTracker && !isTracking && !areaEditMode)
                 {
                     PointF[] hp = GetHandlePoints(region.Value);
 
@@ -1808,11 +2171,11 @@ namespace VideoCensor
                 }
             }
 
-            if (isDrawingTracker && !drawRectangle.IsEmpty)
+            if ((isDrawingTracker || areaDragging) && !drawRectangle.IsEmpty)
             {
-                // Tracker colour = you are adding to that tracker; white = brand new tracker
-                Color drawColor = redefiningSelected && selectedTracker != null
-                    ? selectedTracker.Color : Color.White;
+                // Tracker colour = adding to that tracker; white = new tracker; orange = effect area
+                Color drawColor = areaDragging ? Color.Orange
+                    : redefiningSelected && selectedTracker != null ? selectedTracker.Color : Color.White;
 
                 using (Pen pen = new Pen(drawColor, 2))
                     e.Graphics.DrawRectangle(pen, drawRectangle);
@@ -1827,6 +2190,10 @@ namespace VideoCensor
 
                 if (pickingColour)
                     hint = "Click on the video to pick a colour   (Esc to cancel)";
+                else if (drawAreaMode)
+                    hint = "Drag on the video to draw the effect area   (Esc to cancel)";
+                else if (areaEditMode)
+                    hint = "Editing the effect area: drag to move, corners to resize, circle to rotate   (Esc to finish)";
                 else if (selectedTracker == null)
                     hint = "Drag on the video to create a new region";
                 else if (selectedTracker.Enabled &&
@@ -1896,6 +2263,11 @@ namespace VideoCensor
                     .Where(kv => kv.Value.Source == KeyframeSource.Manual && !kv.Value.Lost)
                     .Select(kv => kv.Key));
 
+            // Snapshot of frames that already hold real data, for "don't overwrite" resume searching
+            Dictionary<long, TrackerRegion> existingFrames = tracker.Frames
+                .Where(kv => !kv.Value.Lost)
+                .ToDictionary(kv => kv.Key, kv => kv.Value.Region);
+
             bool trackRot = tracker.TrackRotation;
             bool trackScl = tracker.TrackScale;
 
@@ -1911,14 +2283,22 @@ namespace VideoCensor
 
             var progress = new Progress<TrackProgress>(p =>
             {
-                tracker.SetKeyframe(p.Frame, p.Region, KeyframeSource.Tracked);
-                tracker.ExtendSectionFrom(startFrame, p.Frame);
+                if (!p.Searching)
+                {
+                    if (p.Lost)
+                        tracker.MarkLostRange(p.Frame, p.Frame, p.Region);
+                    else
+                        tracker.SetKeyframe(p.Frame, p.Region, KeyframeSource.Tracked);
+
+                    tracker.ExtendSectionFrom(startFrame, p.Frame);
+                }
 
                 // Only some reports carry a preview image, which keeps the UI responsive
                 if (p.PreviewJpeg != null)
                 {
                     SetTrackPreview(p.PreviewJpeg, p.Frame);
-                    trackStatusLabel.Text = "Tracking... frame " + p.Frame;
+                    trackStatusLabel.Text = (p.Searching ? "Searching for the target... frame "
+                                                         : "Tracking... frame ") + p.Frame;
                     timeline.CurrentFrame = p.Frame;
                     videoPreview.Invalidate();
                 }
@@ -1930,7 +2310,7 @@ namespace VideoCensor
             {
                 result = await Task.Run(() => RegionTracker.Run(
       path, start.Value, startFrame, direction, stop,
-      keyframes, trackRot, trackScl, trackSettings, singleFrame, colourSettings, total, token, progress));
+      keyframes, trackRot, trackScl, trackSettings, singleFrame, colourSettings, existingFrames, total, token, progress));
             }
             catch (Exception ex)
             {
@@ -2183,6 +2563,7 @@ namespace VideoCensor
 
         private void SelectTracker(Tracker t)
         {
+            if (drawAreaMode) SetAreaMode(false); if (areaEditMode) SetAreaEdit(false);
             if (pickingColour) SetPickMode(false);
             selectedTracker = t;
             timeline.SelectedTracker = t;
@@ -2227,6 +2608,7 @@ namespace VideoCensor
             UpdateEffectPanel();
             UpdateTrackingPanel();
             UpdateMergePanel();
+            UpdateEffectOwnerLabel();
             UpdateRemoveKeyframeButton();
             isUpdatingUi = false;
         }
@@ -2427,6 +2809,8 @@ namespace VideoCensor
             videoPreview.Invalidate();
             videoPreview.Update();
             UpdateRemoveKeyframeButton();
+            if (areaPanel != null && areaPanel.Visible)
+                UpdateAreaPanel();
         }
 
         private void UpdateFrameBitmap()
@@ -2584,9 +2968,58 @@ namespace VideoCensor
                 "FPS: " + videoFps);
         }
 
-        private EffectLayer CurrentEffect =>
-    selectedTracker != null && selectedTracker.Effects.Count > 0
-        ? selectedTracker.Effects[0] : null;
+        // The tracker whose effect is actually applied (the group's lead when merged)
+        private Tracker EffectOwner
+        {
+            get
+            {
+                if (selectedTracker == null) return null;
+
+                if (selectedTracker.MergeGroup > 0)
+                {
+                    Tracker lead = trackers.FirstOrDefault(m =>
+                        m.MergeGroup == selectedTracker.MergeGroup && m.Enabled && m.Effects.Count > 0);
+                    if (lead != null) return lead;
+                }
+
+                return selectedTracker;
+            }
+        }
+
+        private EffectLayer CurrentEffect
+        {
+            get
+            {
+                Tracker o = EffectOwner;
+                return o != null && o.Effects.Count > 0 ? o.Effects[0] : null;
+            }
+        }
+
+        // The colour mask belongs to the selected region's own effect when it has one,
+        // even inside a merge group. Otherwise it falls back to the shared effect.
+        private EffectLayer MaskEffect
+        {
+            get
+            {
+                if (selectedTracker == null) return null;
+                if (selectedTracker.Effects.Count > 0) return selectedTracker.Effects[0];
+                return CurrentEffect;
+            }
+        }
+
+        private void UpdateEffectOwnerLabel()
+        {
+            if (effectOwnerLabel == null) return;
+
+            Tracker owner = EffectOwner;
+            bool shared = selectedTracker != null && owner != null && owner != selectedTracker;
+
+            effectOwnerLabel.Text = shared
+     ? "Merged: effect type, size and opacity come from \"" + owner.Name +
+       "\". The colour mask below is this region's own."
+     : "";
+            effectOwnerLabel.Visible = shared;
+        }
 
         private bool ShouldShowEffects(Tracker t)
         {
@@ -2622,36 +3055,35 @@ namespace VideoCensor
             videoPreview.Invalidate();
         }
 
-        private void UpdateEffectLabels(EffectLayer fx)
-        {
-            amountLabel.Text = (fx.Type == EffectType.Pixelate ? "Block size: " : "Blur radius: ")
-                               + fx.Amount;
-            opacityLabel.Text = "Opacity: " + fx.Opacity + "%";
-        }
-
         // Call with isUpdatingUi already true
         private void UpdateEffectPanel()
         {
             UpdateMaskPanel();
+            UpdateAreaPanel();
+
             EffectLayer fx = CurrentEffect;
             bool on = fx != null;
             bool solid = on && fx.Type == EffectType.SolidColour;
+            bool usesAmount = on && UsesAmount(fx.Type);
 
             effectCombo.Enabled = selectedTracker != null && !isTracking;
             effectCombo.SelectedIndex = on ? (int)fx.Type + 1 : 0;
 
-            amountLabel.Visible = amountSlider.Visible = on && !solid;
+            amountLabel.Visible = amountSlider.Visible = usesAmount;
             opacityLabel.Visible = opacitySlider.Visible = on;
             colourButton.Visible = solid;
 
+            if (effectOptions != null)
+                effectOptions.Bind(fx);
+
             if (!on) return;
 
-            if (!solid)
+            if (usesAmount)
             {
-                amountSlider.Minimum = fx.Type == EffectType.Pixelate ? 2 : 1;
-                amountSlider.Maximum = fx.Type == EffectType.Pixelate ? 100 : 60;
-                amountSlider.Value = Math.Max(amountSlider.Minimum,
-                    Math.Min(amountSlider.Maximum, fx.Amount));
+                AmountRange(fx.Type, out int lo, out int hi);
+                amountSlider.Minimum = lo;
+                amountSlider.Maximum = hi;
+                amountSlider.Value = Math.Max(lo, Math.Min(hi, fx.Amount));
             }
 
             opacitySlider.Value = Math.Max(0, Math.Min(100, fx.Opacity));
@@ -2659,12 +3091,46 @@ namespace VideoCensor
             UpdateEffectLabels(fx);
         }
 
+        private static bool UsesAmount(EffectType t)
+        {
+            return t == EffectType.Pixelate || t == EffectType.GaussianBlur ||
+                   t == EffectType.BoxBlur || t == EffectType.Glitch || t == EffectType.Noise;
+        }
+
+        private static void AmountRange(EffectType t, out int min, out int max)
+        {
+            switch (t)
+            {
+                case EffectType.Pixelate: min = 2; max = 100; break;
+                case EffectType.Noise: min = 1; max = 20; break;
+                default: min = 1; max = 60; break;
+            }
+        }
+
+        private void UpdateEffectLabels(EffectLayer fx)
+        {
+            string name;
+
+            switch (fx.Type)
+            {
+                case EffectType.Pixelate: name = "Block size"; break;
+                case EffectType.Glitch: name = "Glitch strength"; break;
+                case EffectType.Noise: name = "Grain size"; break;
+                default: name = "Blur radius"; break;
+            }
+
+            amountLabel.Text = name + ": " + fx.Amount;
+            opacityLabel.Text = "Opacity: " + fx.Opacity + "%";
+        }
+
+
+
 
 
         // Call with isUpdatingUi already true
         private void UpdateMaskPanel()
         {
-            EffectLayer fx = CurrentEffect;
+            EffectLayer fx = MaskEffect;
             maskPanel.Bind(fx);
 
             if (maskSection != null)
@@ -2794,8 +3260,9 @@ namespace VideoCensor
                 return;
 
             using (Bitmap frameCopy = CurrentFrameAsBitmap())
+            using (Mat sourceCopy = currentFrame.Clone())
             using (var dlg = new ColourTrackingDialog(
-                selectedTracker.ColourTrack, frameCopy, selectedTracker.Name))
+                selectedTracker.ColourTrack, frameCopy, selectedTracker.Name, sourceCopy))
             {
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
@@ -2966,6 +3433,18 @@ namespace VideoCensor
                 return true;
             }
 
+            if (keyData == Keys.Escape && drawAreaMode)
+            {
+                SetAreaMode(false);
+                return true;
+            }
+
+            if (keyData == Keys.Escape && areaEditMode)
+            {
+                SetAreaEdit(false);
+                return true;
+            }
+
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
@@ -3124,6 +3603,195 @@ namespace VideoCensor
             {
                 restoring = false;
             }
+        }
+
+        private string PickProjectFile()
+        {
+            string start = lastProjectFolder;
+
+            if (start == null && projectPath != null)
+                start = Path.GetDirectoryName(projectPath);
+            if (start == null && currentVideo != null)
+                start = Path.GetDirectoryName(currentVideo.FilePath);
+            if (start == null)
+                start = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+
+            using (var dlg = new ProjectBrowserDialog(start))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK)
+                    return null;
+
+                lastProjectFolder = Path.GetDirectoryName(dlg.SelectedPath);
+                return dlg.SelectedPath;
+            }
+        }
+
+        // A position to base a new area on: this frame's region, or the tracker's first known one
+        private TrackerRegion? ReferenceRegionFor(Tracker t)
+        {
+            TrackerRegion? r = t.GetDisplayRegionAt(currentFrameIndex);
+            if (r.HasValue) return r;
+
+            foreach (var kv in t.Frames.OrderBy(k => k.Key))
+                if (!kv.Value.Lost)
+                    return kv.Value.Region;
+
+            return null;
+        }
+
+        private void ResetAreaToRegion(EffectLayer fx, TrackerRegion reg)
+        {
+            fx.AreaOffsetX = 0;
+            fx.AreaOffsetY = 0;
+            fx.AreaWidth = reg.Width;
+            fx.AreaHeight = reg.Height;
+            fx.AreaAngle = 0;
+            fx.AreaRefWidth = reg.Width;
+            fx.AreaRefHeight = reg.Height;
+        }
+
+        // Shows the area in real pixels for the current frame (scaled from the stored reference size)
+        private void UpdateAreaPanel()
+        {
+            if (areaCheck == null) return;
+
+            updatingArea = true;
+            try
+            {
+                EffectLayer fx = CurrentEffect;
+                bool on = fx != null;
+                bool used = on && fx.UseArea;
+
+                areaCheck.Visible = on;
+                areaCheck.Enabled = !isTracking;
+                areaPanel.Visible = used;
+
+                if (on) areaCheck.Checked = fx.UseArea;
+                if (!used) return;
+
+                TrackerRegion? reg = selectedTracker != null
+                    ? selectedTracker.GetDisplayRegionAt(currentFrameIndex) : null;
+                bool has = reg.HasValue && !isTracking;
+
+                foreach (NumericUpDown n in new[] { areaX, areaY, areaW, areaH, areaAngle })
+                    n.Enabled = has;
+                areaDrawButton.Enabled = areaResetButton.Enabled = areaEditButton.Enabled = has;
+
+                double sx = 1, sy = 1;
+                if (reg.HasValue && fx.AreaRefWidth > 0 && fx.AreaRefHeight > 0)
+                {
+                    sx = reg.Value.Width / fx.AreaRefWidth;
+                    sy = reg.Value.Height / fx.AreaRefHeight;
+                }
+
+                SetNumber(areaX, fx.AreaOffsetX * sx);
+                SetNumber(areaY, fx.AreaOffsetY * sy);
+                SetNumber(areaW, fx.AreaWidth * sx);
+                SetNumber(areaH, fx.AreaHeight * sy);
+                SetNumber(areaAngle, fx.AreaAngle);
+            }
+            finally
+            {
+                updatingArea = false;
+            }
+        }
+
+        private static void SetNumber(NumericUpDown n, double v)
+        {
+            decimal d = (decimal)Math.Round(v);
+            n.Value = Math.Max(n.Minimum, Math.Min(n.Maximum, d));
+        }
+
+        private void SetAreaMode(bool on)
+        {
+            drawAreaMode = on;
+            if (!on) areaDragging = false;
+
+            videoPreview.Cursor = (on || pickingColour) ? Cursors.Cross : Cursors.Default;
+            if (areaDrawButton != null)
+                areaDrawButton.Text = on ? "Cancel drawing" : "Draw area on video";
+
+            videoPreview.Invalidate();
+        }
+
+        private void FinishAreaDraw()
+        {
+            areaDragging = false;
+            SetAreaMode(false);
+
+            EffectLayer fx = CurrentEffect;
+            TrackerRegion? regN = selectedTracker != null
+                ? selectedTracker.GetDisplayRegionAt(currentFrameIndex) : null;
+
+            if (fx == null || !regN.HasValue || drawRectangle.Width < 5 || drawRectangle.Height < 5)
+                return;
+
+            PointF p1 = ClampToVideo(ControlToVideo(drawRectangle.Location));
+            PointF p2 = ClampToVideo(ControlToVideo(new System.Drawing.Point(
+                drawRectangle.Right, drawRectangle.Bottom)));
+
+            float w = p2.X - p1.X, h = p2.Y - p1.Y;
+            if (w < 2 || h < 2) return;
+
+            TrackerRegion reg = regN.Value;
+
+            // Where the drawn box sits relative to the region, in the region's own axes
+            double dx = (p1.X + p2.X) / 2.0 - reg.CenterX;
+            double dy = (p1.Y + p2.Y) / 2.0 - reg.CenterY;
+            double th = reg.Rotation * Math.PI / 180.0;
+            double cos = Math.Cos(th), sin = Math.Sin(th);
+
+            fx.AreaOffsetX = dx * cos + dy * sin;
+            fx.AreaOffsetY = -dx * sin + dy * cos;
+            fx.AreaWidth = w;
+            fx.AreaHeight = h;
+            fx.AreaAngle = -reg.Rotation;          // the drawn box is upright on the screen
+            fx.AreaRefWidth = reg.Width;
+            fx.AreaRefHeight = reg.Height;
+            fx.UseArea = true;
+            SetAreaEdit(true);
+
+            UpdateAreaPanel();
+            RefreshEffectPreview();
+            videoPreview.Invalidate();
+            CommitUndo("Draw effect area");
+        }
+
+        private void SetAreaEdit(bool on)
+        {
+            if (on) SetAreaMode(false);          // drawing a new box and editing are exclusive
+
+            areaEditMode = on;
+            if (!on)
+            {
+                activeAreaHandle = -1;
+                areaMoving = false;
+            }
+
+            if (areaEditButton != null)
+                areaEditButton.Text = on ? "Finish editing area" : "Edit area on video";
+
+            videoPreview.Invalidate();
+        }
+
+        // Stores a world-space (video pixel) area back into the effect's region-relative values
+        private void ApplyAreaWorld(EffectLayer fx, TrackerRegion reg, TrackerRegion world)
+        {
+            fx.RebaseTo(reg.Width, reg.Height);     // so the stored pixels are exact for this region size
+
+            double dx = world.CenterX - reg.CenterX, dy = world.CenterY - reg.CenterY;
+            double th = reg.Rotation * Math.PI / 180.0;
+            double cos = Math.Cos(th), sin = Math.Sin(th);
+
+            fx.AreaOffsetX = dx * cos + dy * sin;
+            fx.AreaOffsetY = -dx * sin + dy * cos;
+            fx.AreaWidth = world.Width;
+            fx.AreaHeight = world.Height;
+
+            double angle = world.Rotation - reg.Rotation;
+            while (angle > 180) angle -= 360;
+            while (angle < -180) angle += 360;
+            fx.AreaAngle = angle;
         }
 
     }

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using OpenCvSharp;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace VideoCensor
 {
@@ -17,6 +18,8 @@ namespace VideoCensor
         public long Frame { get; set; }
         public TrackerRegion Region { get; set; }
         public byte[] PreviewJpeg { get; set; }
+        public bool Lost { get; set; }         // gap frame while the target was hidden
+        public bool Searching { get; set; }    // preview only: nothing to store
     }
 
     public class TrackResult
@@ -39,6 +42,21 @@ namespace VideoCensor
         //private const double MinScaleStep = 0.95, MaxScaleStep = 1.05;
         //private const double MaxRotationStepDegrees = 8;
         private const int BackwardChunkSize = 48;
+
+        private const double FitMinAreaPercent = 20;
+        private const float FitBlend = 0.6f;
+
+        private class FitMargins
+        {
+            public float L, R, T, B;     // margins around the coloured patch, in the box's own axes
+            public double Area;          // patch size on the starting frame
+        }
+
+        private struct Extent
+        {
+            public float MinU, MaxU, MinV, MaxV;    // relative to the box centre, along its axes
+            public double Area;
+        }
 
         private class FrameData : IDisposable
         {
@@ -64,6 +82,7 @@ namespace VideoCensor
      TrackingSettings settings,
      bool singleFrame,
      ColourTrackingSettings colour,
+     Dictionary<long, TrackerRegion> existing,
      long totalFrames,
      CancellationToken token,
      IProgress<TrackProgress> progress)
@@ -72,11 +91,14 @@ namespace VideoCensor
                              colour.Rules.Count > 0;
             bool blob = useColour && colour.Mode == ColourTrackMode.ColourBlob;
             bool filtered = useColour && !blob;
+            bool fit = useColour && colour.FitToColour;
+            bool resume = settings.ResumeSearch && !singleFrame;
+            bool keepExisting = resume && settings.ResumeKeepExisting &&
+                                existing != null && existing.Count > 0;
 
             Func<Mat, Mat> maskMaker = null;
             if (useColour)
             {
-                // Reuses the effect mask engine: follow = include, ignore = protect
                 var helper = new EffectLayer
                 {
                     Type = EffectType.GaussianBlur,
@@ -103,11 +125,15 @@ namespace VideoCensor
                 long lastGood = startFrame;
                 FrameData prev = null;
                 Mat anchor = null;
+                Mat resumePatch = null;
+                float resumeOffX = 0, resumeOffY = 0;
                 var missed = new List<long>();
                 var previewClock = Stopwatch.StartNew();
                 long lastPreviewMs = -1000;
                 var blobOffset = new OpenCvSharp.Point2d(0, 0);
                 double blobArea = 0;
+                FitMargins fitMargins = null;
+                long? skipTo = null;
 
                 TrackingSettings relaxed = null;
                 if (singleFrame)
@@ -118,6 +144,14 @@ namespace VideoCensor
                     relaxed.MaxForwardBackwardError = Math.Max(settings.MaxForwardBackwardError, 3.0);
                     relaxed.MaxFlowSpread = Math.Max(settings.MaxFlowSpread, 4.0);
                 }
+
+                // Frames skipped while the target was hidden: lost, or held at the last position
+                Action<bool> flushMissed = lost =>
+                {
+                    foreach (long m in missed)
+                        progress.Report(new TrackProgress { Frame = m, Region = region, Lost = lost });
+                    missed.Clear();
+                };
 
                 try
                 {
@@ -133,6 +167,11 @@ namespace VideoCensor
                                 string problem = SeedProblem(curr, region, blob,
                                     out blobOffset, out blobArea);
 
+                                if (problem == null && fit &&
+                                    !TryMakeFit(curr.Mask, region, out fitMargins))
+                                    problem = "No patch of the tracking colours was found inside this " +
+                                              "region to fit the box to.";
+
                                 if (problem != null)
                                 {
                                     curr.Dispose();
@@ -146,7 +185,6 @@ namespace VideoCensor
                                 }
                             }
 
-                            // The seed anchor compares against the whole patch, so colour modes skip it
                             if (settings.UseAnchor && !trackRotation && !trackScale && !useColour)
                                 anchor = MakeAnchor(curr.Gray, region);
 
@@ -158,6 +196,53 @@ namespace VideoCensor
                         {
                             curr.Dispose();
                             return Result(TrackStopReason.Cancelled, lastGood, f);
+                        }
+
+                        // Searching, and this frame already has tracking: find the far end of it
+                        if (!skipTo.HasValue && keepExisting && missed.Count > 0 &&
+                            missed.Count >= settings.MaxMissedFrames && existing.ContainsKey(f))
+                        {
+                            long end = f;
+                            while (existing.ContainsKey(end + direction))
+                                end += direction;
+                            skipTo = end;
+                        }
+
+                        if (skipTo.HasValue)
+                        {
+                            if (stopFrame.HasValue && f == stopFrame.Value)
+                            {
+                                curr.Dispose();
+                                return Result(TrackStopReason.ReachedStopFrame, lastGood, f);
+                            }
+
+                            if (f != skipTo.Value)
+                            {
+                                curr.Dispose();         // inside the existing run: leave it untouched
+                                continue;
+                            }
+
+                            // Far end of the existing run: carry on tracking from its stored region
+                            skipTo = null;
+                            flushMissed(!settings.ResumeHoldGap);
+
+                            if (resumePatch != null)
+                            {
+                                resumePatch.Dispose();
+                                resumePatch = null;
+                            }
+
+                            // Take only the position from the existing tracking. Keep the size and angle
+                            // of the region that was being searched for, so tracking continues as it was.
+                            TrackerRegion stored = existing[f];
+                            region.CenterX = stored.CenterX;
+                            region.CenterY = stored.CenterY;
+
+                            lastGood = f;
+
+                            prev.Dispose();
+                            prev = curr;
+                            continue;
                         }
 
                         if (keyframes.Contains(f))
@@ -187,15 +272,45 @@ namespace VideoCensor
                             }
                         }
 
+                        // Patience is used up: look for the target's return
+                        if (!stepped && resume && missed.Count >= settings.MaxMissedFrames)
+                        {
+                            trial = region;
+
+                            if (blob)
+                            {
+                                stepped = TryBlobStep(curr.Mask, ref trial, blobOffset, blobArea,
+                                    colour.MinBlobPercent, true);
+                            }
+                            else
+                            {
+                                if (resumePatch == null)
+                                    resumePatch = MakeResumePatch(prev.Gray, region,
+                                        out resumeOffX, out resumeOffY);
+
+                                stepped = resumePatch != null &&
+                                    TryResumeMatch(resumePatch, resumeOffX, resumeOffY, curr.Gray,
+                                        ref trial, settings.ResumeMatchPercent);
+                            }
+                        }
+
                         if (stepped)
                         {
                             if (anchor != null)
                                 RefineWithAnchor(curr.Gray, anchor, ref trial, settings);
 
-                            // Recovered: frames we skipped hold the old region
-                            foreach (long m in missed)
-                                progress.Report(new TrackProgress { Frame = m, Region = region });
-                            missed.Clear();
+                            if (fit && fitMargins != null)
+                                ApplyFit(curr.Mask, ref trial, fitMargins);
+
+                            // Short glitches hold the old position. Long gaps follow the resume setting.
+                            bool longGap = missed.Count > settings.MaxMissedFrames;
+                            flushMissed(longGap && !settings.ResumeHoldGap);
+
+                            if (resumePatch != null)
+                            {
+                                resumePatch.Dispose();
+                                resumePatch = null;
+                            }
 
                             region = trial;
 
@@ -219,11 +334,29 @@ namespace VideoCensor
                         }
                         else
                         {
+                            // While searching, keep the preview alive so you can watch it
+                            if (resume && missed.Count >= settings.MaxMissedFrames &&
+                                previewClock.ElapsedMilliseconds - lastPreviewMs >= 80)
+                            {
+                                progress.Report(new TrackProgress
+                                {
+                                    Frame = f,
+                                    Region = region,
+                                    PreviewJpeg = MakePreview(curr.Gray),
+                                    Searching = true
+                                });
+                                lastPreviewMs = previewClock.ElapsedMilliseconds;
+                            }
+
                             // Keep 'prev' (the last good frame) and try the next frame against it
                             curr.Dispose();
                             missed.Add(f);
 
-                            if (missed.Count > settings.MaxMissedFrames)
+                            int limit = resume
+                                ? settings.MaxMissedFrames + settings.ResumeMaxFrames
+                                : settings.MaxMissedFrames;
+
+                            if (missed.Count > limit)
                                 return Result(TrackStopReason.Lost, lastGood, missed[0]);
                         }
 
@@ -240,6 +373,7 @@ namespace VideoCensor
                 {
                     if (prev != null) prev.Dispose();
                     if (anchor != null) anchor.Dispose();
+                    if (resumePatch != null) resumePatch.Dispose();
                 }
             }
         }
@@ -479,9 +613,11 @@ namespace VideoCensor
         }
 
         private static bool TryBlobStep(Mat mask, ref TrackerRegion region,
-            OpenCvSharp.Point2d offset, double refArea, int minPercent)
+     OpenCvSharp.Point2d offset, double refArea, int minPercent, bool wide = false)
         {
-            int pad = (int)Math.Max(24, 0.5 * Math.Max(region.Width, region.Height));
+            int pad = wide
+                ? Math.Max(mask.Width, mask.Height)
+                : (int)Math.Max(24, 0.5 * Math.Max(region.Width, region.Height));
             OpenCvSharp.Rect win = BoundsOf(region, pad, mask.Width, mask.Height);
 
             if (!FindBlob(mask, win, out OpenCvSharp.Point2d c, out double area))
@@ -553,14 +689,15 @@ namespace VideoCensor
                 return false;
 
             // 2. Optical flow forwards, then backwards as a sanity check
-            var winSize = new OpenCvSharp.Size(31, 31);
+            int win = s.SearchWindow | 1;                                   // must be odd
+            var winSize = new OpenCvSharp.Size(win, win);
             Point2f[] next = (Point2f[])pts.Clone();
             Cv2.CalcOpticalFlowPyrLK(prev, curr, pts, ref next,
-                out byte[] status, out float[] err, winSize, 4);
+                out byte[] status, out float[] err, winSize, s.PyramidLevels);
 
             Point2f[] back = (Point2f[])pts.Clone();
             Cv2.CalcOpticalFlowPyrLK(curr, prev, next, ref back,
-                out byte[] status2, out float[] err2, winSize, 4);
+                out byte[] status2, out float[] err2, winSize, s.PyramidLevels);
 
             var from = new List<Point2f>();
             var to = new List<Point2f>();
@@ -721,6 +858,171 @@ namespace VideoCensor
                 region.CenterX += (float)(dx * strength);
                 region.CenterY += (float)(dy * strength);
             }
+        }
+
+        // A crop of the last good appearance, plus where the region centre sits inside it
+        private static Mat MakeResumePatch(Mat gray, TrackerRegion r, out float offX, out float offY)
+        {
+            offX = 0; offY = 0;
+
+            OpenCvSharp.Rect b = BoundsOf(r, 0, gray.Width, gray.Height);
+            if (b.Width < 16 || b.Height < 16)
+                return null;
+
+            offX = r.CenterX - (b.X + b.Width / 2f);
+            offY = r.CenterY - (b.Y + b.Height / 2f);
+
+            using (var roi = new Mat(gray, b))
+                return roi.Clone();
+        }
+
+        private static bool TryResumeMatch(Mat patch, float offX, float offY, Mat gray,
+            ref TrackerRegion region, int matchPercent)
+        {
+            int pad = (int)Math.Max(120, 1.5 * Math.Max(region.Width, region.Height));
+            OpenCvSharp.Rect win = BoundsOf(region, pad, gray.Width, gray.Height);
+
+            if (win.Width < patch.Width || win.Height < patch.Height)
+                return false;
+
+            using (var window = new Mat(gray, win))
+            using (var result = new Mat())
+            {
+                Cv2.MatchTemplate(window, patch, result, TemplateMatchModes.CCoeffNormed);
+
+                double minV, maxV;
+                OpenCvSharp.Point minL, maxL;
+                Cv2.MinMaxLoc(result, out minV, out maxV, out minL, out maxL);
+
+                if (!(maxV >= matchPercent / 100.0))
+                    return false;
+
+                region.CenterX = win.X + maxL.X + patch.Width / 2f + offX;
+                region.CenterY = win.Y + maxL.Y + patch.Height / 2f + offY;
+                return true;
+            }
+        }
+
+        // Largest connected patch of mask inside 'win', measured along the box's rotated axes
+        private static bool MeasureBlob(Mat mask, OpenCvSharp.Rect win, float refX, float refY,
+            float rotationDeg, out Extent e)
+        {
+            e = new Extent();
+
+            if (win.Width < 2 || win.Height < 2)
+                return false;
+
+            using (var roi = new Mat(mask, win))
+            using (var labels = new Mat())
+            using (var stats = new Mat())
+            using (var centroids = new Mat())
+            using (var sel = new Mat())
+            {
+                int n = Cv2.ConnectedComponentsWithStats(
+                    roi, labels, stats, centroids, PixelConnectivity.Connectivity8, MatType.CV_32S);
+
+                int best = -1, bestArea = 0;
+                for (int i = 1; i < n; i++)
+                {
+                    int a = stats.At<int>(i, (int)ConnectedComponentsTypes.Area);
+                    if (a > bestArea) { bestArea = a; best = i; }
+                }
+
+                if (best < 0)
+                    return false;
+
+                Cv2.InRange(labels, new Scalar(best), new Scalar(best), sel);
+
+                int w = sel.Width, h = sel.Height;
+                var px = new byte[w * h];
+                Marshal.Copy(sel.Data, px, 0, px.Length);
+
+                double th = rotationDeg * Math.PI / 180.0;
+                float cos = (float)Math.Cos(th), sin = (float)Math.Sin(th);
+
+                float minU = float.MaxValue, maxU = float.MinValue;
+                float minV = float.MaxValue, maxV = float.MinValue;
+
+                for (int y = 0; y < h; y++)
+                {
+                    float dy = win.Y + y + 0.5f - refY;
+
+                    for (int x = 0; x < w; x++)
+                    {
+                        if (px[y * w + x] == 0) continue;
+
+                        float dx = win.X + x + 0.5f - refX;
+                        float u = dx * cos + dy * sin;
+                        float v = -dx * sin + dy * cos;
+
+                        if (u < minU) minU = u;
+                        if (u > maxU) maxU = u;
+                        if (v < minV) minV = v;
+                        if (v > maxV) maxV = v;
+                    }
+                }
+
+                e.MinU = minU - 0.5f; e.MaxU = maxU + 0.5f;
+                e.MinV = minV - 0.5f; e.MaxV = maxV + 0.5f;
+                e.Area = bestArea;
+                return true;
+            }
+        }
+
+        // Records the margins between the drawn box and the coloured patch on the starting frame
+        private static bool TryMakeFit(Mat mask, TrackerRegion region, out FitMargins margins)
+        {
+            margins = null;
+
+            OpenCvSharp.Rect win = BoundsOf(region, 0, mask.Width, mask.Height);
+
+            if (!MeasureBlob(mask, win, region.CenterX, region.CenterY, region.Rotation, out Extent e))
+                return false;
+
+            margins = new FitMargins
+            {
+                L = Math.Max(0f, e.MinU + region.Width / 2f),
+                R = Math.Max(0f, region.Width / 2f - e.MaxU),
+                T = Math.Max(0f, e.MinV + region.Height / 2f),
+                B = Math.Max(0f, region.Height / 2f - e.MaxV),
+                Area = e.Area
+            };
+            return true;
+        }
+
+        // Resizes and recentres the box around the coloured patch, plus the starting margins
+        private static void ApplyFit(Mat mask, ref TrackerRegion region, FitMargins fm)
+        {
+            int pad = (int)Math.Max(24, 0.5 * Math.Max(region.Width, region.Height));
+            OpenCvSharp.Rect win = BoundsOf(region, pad, mask.Width, mask.Height);
+
+            if (!MeasureBlob(mask, win, region.CenterX, region.CenterY, region.Rotation, out Extent e))
+                return;
+
+            if (e.Area < fm.Area * FitMinAreaPercent / 100.0)
+                return;
+
+            float u0 = e.MinU - fm.L, u1 = e.MaxU + fm.R;
+            float v0 = e.MinV - fm.T, v1 = e.MaxV + fm.B;
+            float w = u1 - u0, h = v1 - v0;
+
+            if (w < 8 || h < 8)
+                return;
+
+            double th = region.Rotation * Math.PI / 180.0;
+            float cos = (float)Math.Cos(th), sin = (float)Math.Sin(th);
+            float uc = (u0 + u1) / 2f, vc = (v0 + v1) / 2f;
+
+            float ncx = region.CenterX + uc * cos - vc * sin;
+            float ncy = region.CenterY + uc * sin + vc * cos;
+
+            if (ncx < 0 || ncy < 0 || ncx > mask.Width || ncy > mask.Height)
+                return;
+
+            region.CenterX += (ncx - region.CenterX) * FitBlend;
+            region.CenterY += (ncy - region.CenterY) * FitBlend;
+            region.Width += (w - region.Width) * FitBlend;
+            region.Height += (h - region.Height) * FitBlend;
         }
 
 

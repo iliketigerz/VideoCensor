@@ -2,7 +2,6 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -14,8 +13,8 @@ namespace VideoCensor
         private readonly ExportOptions options;
         private readonly long totalFrames;
 
-        private ComboBox qualityCombo;
-        private Label pathLabel, statusLabel;
+        private ComboBox formatCombo, qualityCombo;
+        private Label pathLabel, statusLabel, hintLabel;
         private ProgressBar bar;
         private Button startButton, cancelButton;
         private CancellationTokenSource cts;
@@ -27,23 +26,39 @@ namespace VideoCensor
             options = new ExportOptions { VideoPath = videoPath, Trackers = trackers };
 
             Text = "Export video";
-            ClientSize = new Size(450, 215);
+            ClientSize = new Size(450, 295);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
 
-            Controls.Add(new Label
-            {
-                Text = "Quality",
-                AutoSize = true,
-                Location = new Point(15, 15)
-            });
-
-            qualityCombo = new ComboBox
+            Controls.Add(new Label { Text = "Format", AutoSize = true, Location = new Point(15, 15) });
+            formatCombo = new ComboBox
             {
                 DropDownStyle = ComboBoxStyle.DropDownList,
                 Location = new Point(15, 35),
+                Width = 420
+            };
+            string sourceExt = System.IO.Path.GetExtension(videoPath).ToLowerInvariant();
+            bool sourceIsGif = sourceExt == ".gif";
+
+            var formats = new List<object>
+{
+    "MP4 (H.264, with audio)",
+    "WebM (VP9, with audio)"
+};
+            if (sourceIsGif)
+                formats.Add("GIF (animated, no audio, large files)");
+
+            formatCombo.Items.AddRange(formats.ToArray());
+            formatCombo.SelectedIndex = sourceIsGif ? 2 : sourceExt == ".webm" ? 1 : 0;
+            Controls.Add(formatCombo);
+
+            Controls.Add(new Label { Text = "Quality", AutoSize = true, Location = new Point(15, 70) });
+            qualityCombo = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Location = new Point(15, 90),
                 Width = 420
             };
             qualityCombo.Items.AddRange(new object[]
@@ -55,18 +70,25 @@ namespace VideoCensor
             qualityCombo.SelectedIndex = 1;
             Controls.Add(qualityCombo);
 
+            hintLabel = new Label
+            {
+                ForeColor = SystemColors.GrayText,
+                Location = new Point(15, 118),
+                Size = new Size(420, 34)
+            };
+            Controls.Add(hintLabel);
+
             pathLabel = new Label
             {
-                Text = "Output: " + VideoExporter.NextExportPath(videoPath),
                 AutoEllipsis = true,
-                Location = new Point(15, 70),
+                Location = new Point(15, 158),
                 Size = new Size(420, 36)
             };
             Controls.Add(pathLabel);
 
             bar = new ProgressBar
             {
-                Location = new Point(15, 115),
+                Location = new Point(15, 203),
                 Size = new Size(420, 22),
                 Maximum = (int)Math.Min(int.MaxValue, this.totalFrames),
                 Visible = false
@@ -75,28 +97,18 @@ namespace VideoCensor
 
             statusLabel = new Label
             {
-                Text = "",
                 AutoEllipsis = true,
-                Location = new Point(15, 143),
+                Location = new Point(15, 231),
                 Size = new Size(420, 20)
             };
             Controls.Add(statusLabel);
 
-            startButton = new Button
-            {
-                Text = "Start",
-                Location = new Point(265, 175),
-                Size = new Size(80, 28)
-            };
-            cancelButton = new Button
-            {
-                Text = "Cancel",
-                Location = new Point(355, 175),
-                Size = new Size(80, 28)
-            };
+            startButton = new Button { Text = "Start", Location = new Point(265, 257), Size = new Size(80, 28) };
+            cancelButton = new Button { Text = "Cancel", Location = new Point(355, 257), Size = new Size(80, 28) };
             Controls.Add(startButton);
             Controls.Add(cancelButton);
 
+            formatCombo.SelectedIndexChanged += (s, e) => RefreshText();
             startButton.Click += (s, e) => StartExport();
             cancelButton.Click += (s, e) =>
             {
@@ -113,6 +125,19 @@ namespace VideoCensor
                     statusLabel.Text = "Cancelling...";
                 }
             };
+
+            RefreshText();
+        }
+
+        private ExportFormat SelectedFormat { get { return (ExportFormat)formatCombo.SelectedIndex; } }
+
+        private void RefreshText()
+        {
+            pathLabel.Text = "Output: " + VideoExporter.NextExportPath(options.VideoPath, SelectedFormat);
+
+            hintLabel.Text = SelectedFormat == ExportFormat.Gif
+                ? "GIF quality: High = original size, up to 50 fps. Medium = up to 640 px wide, 25 fps. Small = up to 480 px wide, 15 fps."
+                : "Quality sets the compression. Higher quality gives a larger file.";
         }
 
         private async void StartExport()
@@ -128,11 +153,13 @@ namespace VideoCensor
                 return;
             }
 
-            options.OutputPath = VideoExporter.NextExportPath(options.VideoPath);
+            options.Format = SelectedFormat;
+            options.OutputPath = VideoExporter.NextExportPath(options.VideoPath, options.Format);
             options.Quality = (ExportQuality)qualityCombo.SelectedIndex;
             pathLabel.Text = "Output: " + options.OutputPath;
 
             running = true;
+            formatCombo.Enabled = false;
             qualityCombo.Enabled = false;
             startButton.Enabled = false;
             bar.Visible = true;
@@ -183,10 +210,12 @@ namespace VideoCensor
                 MessageBox.Show("Export failed:\n" + result.Message, "Export",
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
 
+                formatCombo.Enabled = true;
                 qualityCombo.Enabled = true;
                 startButton.Enabled = true;
                 bar.Visible = false;
                 statusLabel.Text = "";
+                RefreshText();
             }
         }
     }

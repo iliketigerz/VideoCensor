@@ -1,6 +1,9 @@
 ﻿using System;
 using System.Drawing;
 using System.Windows.Forms;
+using System.Collections.Generic;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 
 namespace VideoCensor
 {
@@ -17,19 +20,26 @@ namespace VideoCensor
         private readonly Button removeButton;
         private readonly TrackBar toleranceSlider, blobSlider;
 
+        private readonly OpenCvSharp.Mat source;
+        private readonly CheckBox showMatch;
+        private Bitmap overlay;
+
+        private readonly CheckBox fitCheck;
+
         // The edited copy. Only meaningful when the dialog returned OK.
         public ColourTrackingSettings Result { get { return work; } }
 
         private MaskRule Selected { get { return list.SelectedItem as MaskRule; } }
 
         public ColourTrackingDialog(ColourTrackingSettings current, Bitmap currentFrame,
-            string trackerName)
+     string trackerName, OpenCvSharp.Mat sourceFrame)
         {
             work = current.Clone();
             frame = currentFrame;
+            source = sourceFrame;
 
             Text = "Colour tracking - " + trackerName;
-            ClientSize = new Size(520, 706);
+            ClientSize = new Size(520, 744);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
@@ -104,6 +114,20 @@ namespace VideoCensor
             Controls.Add(addButton);
             Controls.Add(removeButton);
 
+            showMatch = new CheckBox
+            {
+                Text = "Show what matches (bright = matches)",
+                AutoSize = true,
+                Location = new Point(230, 478)
+            };
+            Controls.Add(showMatch);
+            showMatch.CheckedChanged += (s, e) => RefreshPreview();
+            FormClosed += (s, e) =>
+            {
+                picture.Image = null;
+                if (overlay != null) overlay.Dispose();
+            };
+
             Controls.Add(new Label
             {
                 Text = "This colour is",
@@ -157,12 +181,25 @@ namespace VideoCensor
             Controls.Add(blobLabel);
             Controls.Add(blobSlider);
 
-            var ok = new Button { Text = "OK", Location = new Point(340, 666), Size = new Size(80, 28) };
+            fitCheck = new CheckBox
+            {
+                Text = "Resize the box to fit the coloured area (keeps the margin you drew around it)",
+                AutoSize = false,
+                Location = new Point(12, 660),
+                Size = new Size(496, 36)
+            };
+            fitCheck.CheckedChanged += (s, e) =>
+            {
+                if (!updating) work.FitToColour = fitCheck.Checked;
+            };
+            Controls.Add(fitCheck);
+
+            var ok = new Button { Text = "OK", Location = new Point(340, 704), Size = new Size(80, 28) };
             var cancel = new Button
             {
                 Text = "Cancel",
                 DialogResult = DialogResult.Cancel,
-                Location = new Point(430, 666),
+                Location = new Point(430, 704),
                 Size = new Size(80, 28)
             };
             Controls.Add(ok);
@@ -212,6 +249,7 @@ namespace VideoCensor
                 if (updating || r == null) return;
                 r.Exclude = ruleModeCombo.SelectedIndex == 1;
                 list.Invalidate();
+                RefreshPreview();
             };
 
             toleranceSlider.Scroll += (s, e) =>
@@ -221,6 +259,7 @@ namespace VideoCensor
                 r.Tolerance = toleranceSlider.Value / 2.0;
                 toleranceLabel.Text = "Tolerance: " + r.Tolerance.ToString("0.0");
                 list.Invalidate();
+                RefreshPreview();
             };
 
             blobSlider.Scroll += (s, e) =>
@@ -254,10 +293,64 @@ namespace VideoCensor
             modeCombo.SelectedIndex = (int)work.Mode;
             blobSlider.Value = Math.Max(blobSlider.Minimum,
                 Math.Min(blobSlider.Maximum, work.MinBlobPercent));
+            fitCheck.Checked = work.FitToColour;
             updating = false;
 
             Reload(0);
             RefreshMode();
+        }
+
+        private void RefreshPreview()
+        {
+            Bitmap old = overlay;
+            overlay = null;
+
+            if (showMatch.Checked && source != null && work.Rules.Count > 0)
+            {
+                var helper = new EffectLayer
+                {
+                    Type = EffectType.GaussianBlur,
+                    UseColourMask = true,
+                    MaskRules = new List<MaskRule>(work.Rules)
+                };
+
+                using (OpenCvSharp.Mat mask = EffectRenderer.BuildColourMask(source, helper))
+                using (var dim = new OpenCvSharp.Mat())
+                {
+                    source.ConvertTo(dim, source.Type(), 0.25, 0);
+                    source.CopyTo(dim, mask);
+                    overlay = MatToBitmap(dim);
+                }
+            }
+
+            picture.Image = overlay ?? frame;
+            if (old != null) old.Dispose();
+        }
+
+        private static Bitmap MatToBitmap(OpenCvSharp.Mat m)
+        {
+            int w = m.Width, h = m.Height;
+            var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
+
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h),
+                ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                var row = new byte[w * 3];
+                long step = m.Step();
+
+                for (int y = 0; y < h; y++)
+                {
+                    Marshal.Copy(IntPtr.Add(m.Data, (int)(y * step)), row, 0, row.Length);
+                    Marshal.Copy(row, 0, IntPtr.Add(bd.Scan0, y * bd.Stride), row.Length);
+                }
+            }
+            finally
+            {
+                bmp.UnlockBits(bd);
+            }
+
+            return bmp;
         }
 
         private void RefreshMode()
@@ -281,6 +374,7 @@ namespace VideoCensor
 
             blobSlider.Enabled = work.Mode == ColourTrackMode.ColourBlob;
             blobLabel.Text = BlobText();
+            fitCheck.Enabled = work.Mode != ColourTrackMode.Off;
         }
 
         private string BlobText()
@@ -299,6 +393,7 @@ namespace VideoCensor
                 list.SelectedIndex = Math.Max(0, Math.Min(sel, list.Items.Count - 1));
 
             ShowRule();
+            RefreshPreview();
         }
 
         private void ShowRule()

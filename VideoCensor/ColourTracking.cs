@@ -16,12 +16,15 @@ namespace VideoCensor
         // Blob mode: lost when the matching patch shrinks below this share of its seed size
         public int MinBlobPercent { get; set; } = 30;
 
+        public bool FitToColour { get; set; }
+
         public ColourTrackingSettings Clone()
         {
             return new ColourTrackingSettings
             {
                 Mode = Mode,
                 MinBlobPercent = MinBlobPercent,
+                FitToColour = FitToColour,
                 Rules = Rules.Select(r => new MaskRule
                 {
                     ColorArgb = r.ColorArgb,

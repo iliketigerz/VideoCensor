@@ -22,6 +22,15 @@ namespace VideoCensor
         public double MaxScaleStepPercent { get; set; } = 5;
         public double MaxRotationStepDegrees { get; set; } = 8;
 
+        public bool ResumeSearch { get; set; }
+        public int ResumeMaxFrames { get; set; } = 150;
+        public int ResumeMatchPercent { get; set; } = 75;
+        public bool ResumeHoldGap { get; set; }
+
+        public int SearchWindow { get; set; } = 31;    // pixels
+        public int PyramidLevels { get; set; } = 4;
+        public bool ResumeKeepExisting { get; set; }
+
         public TrackingSettings Clone()
         {
             return (TrackingSettings)MemberwiseClone();
@@ -67,7 +76,9 @@ namespace VideoCensor
                 && AnchorStrengthPercent == o.AnchorStrengthPercent
                 && AnchorMatchPercent == o.AnchorMatchPercent
                 && Math.Abs(MaxScaleStepPercent - o.MaxScaleStepPercent) < 1e-6
-                && Math.Abs(MaxRotationStepDegrees - o.MaxRotationStepDegrees) < 1e-6;
+                && Math.Abs(MaxRotationStepDegrees - o.MaxRotationStepDegrees) < 1e-6
+                && SearchWindow == o.SearchWindow
+                && PyramidLevels == o.PyramidLevels;
         }
 
         // The preset these values match, or Custom
@@ -89,14 +100,19 @@ namespace VideoCensor
             MinPoints = Math.Clamp(MinPoints, 2, 100);
             MinInlierRatio = Math.Clamp(MinInlierRatio, 0.05, 1.0);
             MaxMissedFrames = Math.Clamp(MaxMissedFrames, 0, 100);
-            MaxForwardBackwardError = Math.Clamp(MaxForwardBackwardError, 0.1, 20.0);
-            MaxFlowSpread = Math.Clamp(MaxFlowSpread, 0.5, 20.0);
+            MaxForwardBackwardError = Math.Clamp(MaxForwardBackwardError, 0.1, 30.0);
+            MaxFlowSpread = Math.Clamp(MaxFlowSpread, 0.5, 60.0);
+            SearchWindow = Math.Clamp(SearchWindow, 11, 151);
+            PyramidLevels = Math.Clamp(PyramidLevels, 1, 8);
             MaxCorners = Math.Clamp(MaxCorners, 20, 1000);
             FeatureAreaPercent = Math.Clamp(FeatureAreaPercent, 20, 100);
             AnchorStrengthPercent = Math.Clamp(AnchorStrengthPercent, 0, 100);
             AnchorMatchPercent = Math.Clamp(AnchorMatchPercent, 30, 99);
             MaxScaleStepPercent = Math.Clamp(MaxScaleStepPercent, 0.5, 50.0);
             MaxRotationStepDegrees = Math.Clamp(MaxRotationStepDegrees, 0.5, 90.0);
+            ResumeMaxFrames = Math.Clamp(ResumeMaxFrames, 10, 600);
+            ResumeMatchPercent = Math.Clamp(ResumeMatchPercent, 40, 95);
+
         }
     }
 }

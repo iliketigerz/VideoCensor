@@ -166,6 +166,12 @@ namespace VideoCensor
 
             foreach (TrackerSection sec in t.Sections)
             {
+                if (t.Kind == RegionKind.Fixed)
+                {
+                    AddSeg(segs, sec.Start, sec.End, SegState.Solid);   // no red or hatched bars for fixed regions
+                    continue;
+                }
+
                 var keys = t.Frames.Keys
                     .Where(k => k >= sec.Start && k <= sec.End)
                     .OrderBy(k => k)
